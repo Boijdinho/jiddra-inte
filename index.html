@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- worker-src blob: is for the keepalive timer inside vendor/mqtt.min.js -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884; worker-src blob:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#DDF0E4">
+<title>Spot On</title>
+<meta name="description" content="A game for two about how well you know each other.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="vendor/bricolage.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="vendor/mqtt.min.js" defer></script>
+<script src="app.js" type="module"></script>
+</head>
+<body>
+<header class="bar">
+  <p class="wordmark" id="wordmark">Spot On</p>
+  <button type="button" class="quiet" id="leave" hidden>Leave game</button>
+</header>
+<p class="notice" id="notice" role="status"></p>
+
+<div class="layout">
+  <div class="stage" id="stage" data-mode="logo" role="group" aria-label="Players">
+    <div class="pair">
+      <div class="disc cobalt" id="disc-guest">
+        <span class="fill"></span>
+        <span class="label"><span class="who"></span><span class="score"></span><span class="state"></span></span>
+      </div>
+      <div class="disc coral" id="disc-host">
+        <span class="fill"></span>
+        <span class="lens"></span>
+        <span class="label"><span class="who"></span><span class="score"></span><span class="state"></span></span>
+      </div>
+      <span class="gain" id="gain" aria-hidden="true"></span>
+    </div>
+  </div>
+  <main id="screen">
+    <noscript><p>Spot On needs JavaScript to run.</p></noscript>
+  </main>
+</div>
+
+<p class="sr" id="live" aria-live="polite"></p>
+
+<dialog id="leave-dialog" aria-labelledby="leave-title">
+  <h2 id="leave-title">Leave this game?</h2>
+  <p>Your place is kept on this device. Open the invite link again to come back.</p>
+  <div class="actions">
+    <button type="button" class="primary" id="leave-stay">Keep playing</button>
+    <button type="button" class="secondary" id="leave-go">Leave game</button>
+  </div>
+</dialog>
+</body>
+</html>
