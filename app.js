@@ -336,7 +336,8 @@ function waitingScreen(view) {
   const url = `${location.origin}${location.pathname}#${roomKey}`;
   const link = h('input', { type: 'text', class: 'link', readonly: true, onfocus: () => link.select() });
   link.value = url;
-  const copy = h('button', { type: 'button', class: 'primary' }, 'Copy link');
+  const canShare = typeof navigator.share === 'function';
+  const copy = h('button', { type: 'button', class: canShare ? 'secondary' : 'primary' }, 'Copy link');
   let resetTimer = 0;
   copy.addEventListener('click', async () => {
     let done = false;
@@ -353,17 +354,18 @@ function waitingScreen(view) {
     clearTimeout(resetTimer);
     resetTimer = setTimeout(() => { copy.textContent = 'Copy link'; }, 2500);
   });
-  const share = typeof navigator.share === 'function' && h('button', {
+  // Opens the phone's own share menu. Closing it without sending is not an error.
+  const share = canShare && h('button', {
     type: 'button',
-    class: 'secondary',
-    onclick: () => navigator.share({ title: 'Jiddra inte', text: 'So you think you know me? Come and play.', url }).catch(() => {}),
-  }, 'Share');
+    class: 'primary',
+    onclick: () => navigator.share({ title: 'Jiddra inte', text: `${view.me.name} dares you to a game of Jiddra inte. Think you know me?`, url }).catch(() => {}),
+  }, 'Send invite');
   return {
     nodes: [card(
       h('h2', { tabindex: '-1' }, 'Invite your other half'),
       h('p', { class: 'lede' }, 'Send them this link. They open it on their own phone or computer, and you each play on your own screen.'),
       h('label', { class: 'field' }, h('span', {}, 'Invite link'), link),
-      h('div', { class: 'actions' }, copy, share),
+      h('div', { class: 'actions' }, share, copy),
       h('p', { class: 'soft small' }, 'Only send it to one person. The game only has room for two.'))],
   };
 }
