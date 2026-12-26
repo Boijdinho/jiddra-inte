@@ -1,15 +1,18 @@
 // Game rules and state. Each player owns one document; everything shown is derived from (my doc, peer doc).
 import { connect as netConnect } from './net.js';
-import { PACKS } from './questions.js';
+import { MIXED, PACKS } from './questions.js';
+import { TALK_MIX, TALKS } from './talks.js';
 
-const TOTAL = 10, PACK_ROUNDS = 8, TEXT_ROUNDS = 2, MAX_SCORE = 6;
+const TOTAL = 8, PACK_ROUNDS = 6, TEXT_ROUNDS = 4, MAX_SCORE = 5;
 const HEARTBEAT = 4000, ONLINE_FOR = 12000, REPLY_GAP = 1000;
-const NAME_MAX = 24, TEXT_MAX = 200, QUESTION_MAX = 160, USED_MAX = 1000;
-const USED_KEY = 'spoton:used';
+const NAME_MAX = 24, TEXT_MAX = 600, QUESTION_MAX = 160, USED_MAX = 1000;
+const SKIP_GUARD = 600; // a second tap on Skip must not hit the next question too
+const USED_KEY = 'jiddrainte:used';
 
-const pointsFor = r => (r === 4 || r === 5 ? 2 : 1);
-const subjectRole = r => (r % 2 ? 'guest' : 'host');
-const freshFields = g => ({ g, locks: {}, vals: {}, own: {}, verdicts: {}, next: 0 });
+const pointsFor = r => (r === 2 || r === 3 ? 2 : 1);
+const leadRole = r => (r % 2 ? 'guest' : 'host'); // the subject
+const packRounds = mode => (mode === 'talk' ? TOTAL : PACK_ROUNDS);
+const freshFields = g => ({ g, locks: {}, vals: {}, own: {}, verdicts: {}, opened: {}, skip: {}, next: 0 });
 
 // ---------- validation: peer docs (and whatever is in storage) are untrusted ----------
 
@@ -24,7 +27,7 @@ const clean = (x, max) => typeof x !== 'string' ? ''
 
 const cleanValue = x => (Number.isInteger(x) && x >= 0 && x < 4 ? x : clean(x, TEXT_MAX) || undefined);
 
-/** Copies only valid entries for rounds 0..9. */
+/** Copies only valid entries for rounds 0..7. */
 function cleanRounds(raw, read) {
   const out = {};
   if (isObject(raw)) for (let r = 0; r < TOTAL; r++) {
@@ -35,21 +38,24 @@ function cleanRounds(raw, read) {
 }
 
 function cleanDoc(raw) {
-  if (!isObject(raw) || raw.v !== 1 || !isId(raw.id) || !isCount(raw.n) || !['host', 'guest'].includes(raw.role)) return null;
-  const host = raw.role === 'host', game = raw.game;
-  const locks = cleanRounds(raw.locks, x => x === true || undefined);
+  if (!isObject(raw) || raw.v !== 2 || !isId(raw.id) || !isCount(raw.n) || !['host', 'guest'].includes(raw.role)) return null;
+  const host = raw.role === 'host', game = raw.game, mode = game?.mode === 'talk' ? 'talk' : 'guess';
+  const flags = x => cleanRounds(x, v => v === true || undefined);
+  const locks = flags(raw.locks);
   const ifLocked = map => Object.fromEntries(Object.entries(map).filter(([r]) => locks[r]));
   return {
-    v: 1, id: raw.id, role: raw.role, n: raw.n, name: clean(raw.name, NAME_MAX),
+    v: 2, id: raw.id, role: raw.role, n: raw.n, name: clean(raw.name, NAME_MAX),
     partner: host && isId(raw.partner) ? raw.partner : null,
     game: host && isObject(game) && isCount(game.no) && isId(game.packId)
-      && Array.isArray(game.qs) && game.qs.length === PACK_ROUNDS && game.qs.every(isId)
-      ? { no: game.no, packId: game.packId, qs: [...game.qs] } : null,
+      && Array.isArray(game.qs) && game.qs.length === packRounds(mode) && game.qs.every(isId)
+      ? { no: game.no, mode, packId: game.packId, qs: [...game.qs] } : null,
     g: isCount(raw.g) ? raw.g : 0,
     locks,
     vals: ifLocked(cleanRounds(raw.vals, cleanValue)),
     own: ifLocked(cleanRounds(raw.own, x => clean(x, QUESTION_MAX) || undefined)),
     verdicts: cleanRounds(raw.verdicts, x => (isBool(x) ? x : undefined)),
+    opened: ifLocked(flags(raw.opened)),
+    skip: flags(raw.skip),
     next: isCount(raw.next) ? Math.min(raw.next, TOTAL) : 0,
   };
 }
@@ -61,7 +67,7 @@ const read = (storage, key) => { try { return JSON.parse(storage.getItem(key)); 
 const write = (storage, key, value) => { try { storage.setItem(key, JSON.stringify(value)); } catch {} };
 
 function readSaved(storage, key) {
-  const raw = read(storage, 'spoton:' + key);
+  const raw = read(storage, 'jiddrainte:' + key);
   const doc = cleanDoc(raw?.doc);
   return doc && { doc, secret: cleanRounds(raw.secret, cleanValue), peer: cleanDoc(raw.peer) };
 }
@@ -81,15 +87,21 @@ export function loadSaved(key, storage = browserStorage()) {
 const shuffle = (list, random) =>
   list.map(x => [random(), x]).sort((a, b) => a[0] - b[0]).map(([, x]) => x);
 
-/** 6 choice + 2 text (more of one kind if the pack is short of the other), with the texts split between the players. */
+/** Unseen first (index -1) in random order, then the ones seen longest ago. */
+const rank = (questions, used, random) =>
+  shuffle(questions, random).sort((a, b) => used.lastIndexOf(a.id) - used.lastIndexOf(b.id));
+
+const pickTalks = (questions, used, random) =>
+  shuffle(rank(questions, used, random).slice(0, TOTAL), random).map(q => q.id);
+
+/** 4 text + 2 choice (more of one kind if the pack is short of the other), each kind split between the players. */
 function pickQuestions(questions, used, random) {
-  // Unseen first (index -1) in random order, then the ones seen longest ago.
-  const ranked = shuffle(questions, random).sort((a, b) => used.lastIndexOf(a.id) - used.lastIndexOf(b.id));
+  const ranked = rank(questions, used, random);
   const choices = ranked.filter(q => q.options), texts = ranked.filter(q => !q.options);
   const textCount = Math.min(texts.length, Math.max(TEXT_ROUNDS, PACK_ROUNDS - choices.length));
   const picked = [...texts.slice(0, textCount), ...choices.slice(0, PACK_ROUNDS - textCount)];
   // Slots alternate between the players, so consecutive picks get different subjects.
-  const mine = shuffle([0, 2, 4, 6], random), theirs = shuffle([1, 3, 5, 7], random);
+  const mine = shuffle([0, 2, 4], random), theirs = shuffle([1, 3, 5], random);
   const qs = [];
   picked.forEach((q, i) => { qs[(i % 2 ? theirs : mine)[i >> 1]] = q.id; });
   return qs;
@@ -98,13 +110,13 @@ function pickQuestions(questions, used, random) {
 // ---------- session ----------
 
 export function createSession({
-  key, role, connect = netConnect, storage = browserStorage(), packs = PACKS,
+  key, role, connect = netConnect, storage = browserStorage(), packs = PACKS, mixed = MIXED, talks = TALKS, talkMix = TALK_MIX,
   now = Date.now, random = Math.random,
   setInterval = globalThis.setInterval.bind(globalThis), clearInterval = globalThis.clearInterval.bind(globalThis),
 }) {
   let doc, secret, peer; // my broadcast doc, all my locked values, the last valid peer doc
   let status = 'connecting', net = null, destroyed = false;
-  let heardAt = -Infinity, sentAt = -Infinity, repliedAt = -Infinity, peerTab = null, lastView = '';
+  let heardAt = -Infinity, sentAt = -Infinity, repliedAt = -Infinity, movedAt = -Infinity, peerTab = null, lastView = '';
   const listeners = new Set();
   const tab = crypto.randomUUID(); // tells the peer that this page was reloaded
 
@@ -113,22 +125,31 @@ export function createSession({
     if (saved) ({ doc, secret, peer } = saved);
     return !!saved;
   }
-  const save = () => write(storage, 'spoton:' + key, { doc, secret, peer });
+  const save = () => write(storage, 'jiddrainte:' + key, { doc, secret, peer });
 
   // ---------- derived state ----------
 
   const isHost = () => doc.role === 'host';
   const isFull = () => !isHost() && !!peer?.partner && peer.partner !== doc.id;
   const isOnline = () => now() - heardAt < ONLINE_FOR;
-  const isMySubject = r => subjectRole(r) === doc.role;
+  const iLead = r => leadRole(r) === doc.role;
   /** The peer's per-game fields, or empty ones while it is still in another game. */
   const theirs = () => (peer?.g === doc.g ? peer : freshFields(doc.g));
 
+  /** The mixed pack is every pack without adult questions, so a guest also refuses a mixed game that has one. */
+  function findPack(id) {
+    const all = list => list.flatMap(p => p.questions);
+    if (id === mixed.id) return { ...mixed, mode: 'guess', questions: all(packs.filter(p => !p.adult)) };
+    if (id === talkMix.id) return { ...talkMix, mode: 'talk', questions: all(talks) };
+    const pack = packs.find(p => p.id === id), talk = talks.find(p => p.id === id);
+    return pack ? { ...pack, mode: 'guess' } : talk && { ...talk, mode: 'talk' };
+  }
+
   /** Looks up a game's pack and questions; null if this copy of the site does not have them. */
   function resolve(game) {
-    const pack = game && packs.find(p => p.id === game.packId);
+    const pack = game && findPack(game.packId);
     const questions = pack && game.qs.map(id => pack.questions.find(q => q.id === id));
-    return questions?.every(Boolean) ? { pack, questions } : null;
+    return pack?.mode === game?.mode && questions?.every(Boolean) ? { mode: pack.mode, pack, questions } : null;
   }
   function currentGame() {
     const game = isHost() ? doc.game : peer?.partner === doc.id ? peer.game : null;
@@ -143,15 +164,18 @@ export function createSession({
     return doc.next >= TOTAL ? 'result' : 'play';
   }
 
-  const kindOf = (game, r) => (r >= PACK_ROUNDS ? 'own' : game.questions[r].options ? 'choice' : 'text');
+  const kindOf = (game, r) => (game.mode === 'talk' ? 'talk' : r >= PACK_ROUNDS ? 'own' : game.questions[r].options ? 'choice' : 'text');
 
-  function roundState(game, r) {
-    const kind = kindOf(game, r), mineIsTruth = isMySubject(r), them = theirs();
-    const valueIn = d => {
-      const v = d.vals[r];
-      return v !== undefined && (typeof v === 'number') === (kind === 'choice') ? v : null;
-    };
-    const locked = !!doc.locks[r];
+  /** Whether a clean value is an answer to this kind of round. */
+  const fits = (game, r, v) => (kindOf(game, r) === 'choice'
+    ? typeof v === 'number' && v < game.questions[r].options.length : typeof v === 'string');
+
+  const roundState = (game, r) => (game.mode === 'talk' ? talkState : guessState)(game, r);
+
+  function guessState(game, r) {
+    const kind = kindOf(game, r), mineIsTruth = iLead(r), them = theirs();
+    const valueIn = d => (fits(game, r, d.vals[r]) ? d.vals[r] : null);
+    const locked = !!doc.locks[r], peerLocked = !!them.locks[r];
     const mine = valueIn(doc), other = locked ? valueIn(them) : null;
     const open = mine !== null && other !== null;
     const match = !open ? null
@@ -159,23 +183,51 @@ export function createSession({
       : (mineIsTruth ? doc : them).verdicts[r] ?? null;
     const written = kind === 'own' ? (mineIsTruth ? doc : them).own[r] : null;
     const question = kind !== 'own' ? game.questions[r] : written ? { q: written, you: written } : null;
+    const canLock = !locked && (mineIsTruth || (peerLocked && !!question)); // the subject goes first
     return {
-      kind, question, match,
+      kind, question, match, peerLocked, canLock,
       subject: mineIsTruth ? 'me' : 'peer',
-      stage: !locked ? 'answer' : !open ? 'locked' : match === null ? 'judge' : 'reveal',
-      peerLocked: !!them.locks[r],
-      canLock: !locked && (kind !== 'own' || mineIsTruth || !!question),
+      stage: canLock ? 'answer' : !locked ? 'wait' : !open ? 'locked' : match === null ? 'judge' : 'reveal',
       myValue: locked ? secret[r] ?? null : null,
       peerValue: open ? other : null,
     };
   }
 
-  function resultRound(s, r) {
-    const shown = v => (s.kind === 'choice' && v !== null ? s.question.options[v] : v);
+  function talkState(game, r) {
+    const them = theirs(), locked = !!doc.locks[r], peerLocked = !!them.locks[r];
+    const peerValue = locked && them.opened[r] && fits(game, r, them.vals[r]) ? them.vals[r] : null;
+    const myOpen = !!doc.opened[r], peerOpen = peerValue !== null, bothOpen = myOpen && peerOpen;
+    return {
+      kind: 'talk', question: game.questions[r],
+      stage: !locked ? 'answer' : peerLocked ? 'open' : 'locked',
+      peerLocked, canLock: !locked, canSkip: !bothOpen,
+      myOpen, peerOpen, canOpen: locked && peerLocked && !myOpen, canNext: bothOpen,
+      myValue: locked ? secret[r] ?? null : null, peerValue,
+    };
+  }
+
+  const copy = q => q && { q: q.q, ...(q.you && { you: q.you }), ...(q.options && { options: [...q.options] }) };
+
+  function guessResult(s, r) {
     const [truth, guess] = s.subject === 'me' ? [s.myValue, s.peerValue] : [s.peerValue, s.myValue];
-    const question = s.kind === 'own' ? s.question?.q ?? ''
-      : s.subject === 'me' ? s.question.you : s.question.q.replaceAll('{name}', () => peer.name);
-    return { question, kind: s.kind, subject: s.subject, truth: shown(truth), guess: shown(guess), match: s.match, points: pointsFor(r) };
+    return { kind: s.kind, subject: s.subject, question: copy(s.question) ?? { q: '', you: '' }, truth, guess, match: s.match, points: pointsFor(r) };
+  }
+
+  /** Opened answers stay in the recap of a skipped round; the others were never sent. Both players see the same. */
+  function talkResult(s, r) {
+    return {
+      question: copy(s.question), mine: s.myOpen ? s.myValue : null, theirs: s.peerValue,
+      skipped: !s.canNext && !!(doc.skip[r] || theirs().skip[r]),
+    };
+  }
+
+  function resultOf(game, rounds, mine, others) {
+    const packName = game.pack.name;
+    if (game.mode === 'talk') return { mode: 'talk', packName, rounds: rounds.map(talkResult) };
+    return {
+      mode: 'guess', me: mine, peer: others, max: MAX_SCORE, percent: Math.round((mine + others) / (2 * MAX_SCORE) * 100),
+      packName, rounds: rounds.map(guessResult),
+    };
   }
 
   function view() {
@@ -183,18 +235,14 @@ export function createSession({
     const rounds = game ? Array.from({ length: TOTAL }, (_, r) => roundState(game, r)) : [];
     const matched = subject => rounds.reduce((sum, s, r) => sum + (s.subject === subject && s.match ? pointsFor(r) : 0), 0);
     const mine = matched('peer'), others = matched('me'); // points go to the guesser
-    const copy = q => q && { q: q.q, you: q.you, ...(q.options && { options: [...q.options] }) };
     const r = doc.next;
     return {
-      phase: at, status,
+      phase: at, mode: game?.mode ?? null, status,
       me: { name: doc.name, role: doc.role, score: mine },
       peer: peer?.name ? { name: peer.name, online: isOnline(), score: others } : null,
       round: at !== 'play' ? null
-        : { index: r, total: TOTAL, points: pointsFor(r), ...rounds[r], question: copy(rounds[r].question) },
-      result: at !== 'result' ? null : {
-        me: mine, peer: others, max: MAX_SCORE, percent: Math.round((mine + others) / (2 * MAX_SCORE) * 100),
-        packName: game.pack.name, rounds: rounds.map(resultRound),
-      },
+        : { index: r, total: TOTAL, ...(game.mode === 'guess' && { points: pointsFor(r) }), ...rounds[r], question: copy(rounds[r].question) },
+      result: at === 'result' ? resultOf(game, rounds, mine, others) : null,
     };
   }
 
@@ -242,16 +290,42 @@ export function createSession({
       newGame(peer.game.no, peer.game.qs);
       changed = true;
     }
-    const game = currentGame(), them = theirs();
+    const game = currentGame();
     if (!game) return changed;
-    // The only place a value enters the broadcast doc: both have locked that round.
-    for (let r = 0; r < TOTAL; r++) if (doc.locks[r] && them.locks[r] && !(r in doc.vals) && r in secret) {
-      doc.vals[r] = secret[r];
+    if (game.mode === 'talk') ignoreEarlyOpens();
+    else changed = releaseValues() || changed;
+    // Follow the peer's Next or Skip, but only past rounds that are really finished.
+    while (doc.next < theirs().next && isFinished(game, doc.next)) {
+      advance();
       changed = true;
     }
-    // Follow the peer's Next, but only past rounds that are really finished.
-    while (doc.next < them.next && roundState(game, doc.next).stage === 'reveal') {
-      doc.next++;
+    return changed;
+  }
+
+  function isFinished(game, r) {
+    const s = roundState(game, r);
+    return game.mode === 'talk' ? s.canNext || !!theirs().skip[r] : s.stage === 'reveal';
+  }
+
+  function advance() {
+    doc.next++;
+    movedAt = now();
+  }
+
+  /** Talk: the peer may open only when I have locked too. Either may go first. */
+  function ignoreEarlyOpens() {
+    const them = theirs();
+    for (let r = 0; r < TOTAL; r++) if (!doc.locks[r]) { delete them.opened[r]; delete them.vals[r]; }
+  }
+
+  function releaseValues() {
+    const them = theirs();
+    let changed = false;
+    // A guess that claims to be locked before I have answered does not count.
+    for (let r = 0; r < TOTAL; r++) if (iLead(r) && !doc.locks[r]) { delete them.locks[r]; delete them.vals[r]; }
+    // A value enters the broadcast doc only here (and in open() for talk): both have locked that round.
+    for (let r = 0; r < TOTAL; r++) if (doc.locks[r] && them.locks[r] && !(r in doc.vals) && r in secret) {
+      doc.vals[r] = secret[r];
       changed = true;
     }
     return changed;
@@ -291,12 +365,12 @@ export function createSession({
   }
 
   function start(packId) {
-    const pack = packs.find(p => p.id === packId);
-    if (!isHost() || !['lobby', 'result'].includes(phase()) || !(pack?.questions.length >= PACK_ROUNDS)) return;
-    const qs = pickQuestions(pack.questions, readUsed(storage), random);
+    const pack = findPack(packId);
+    if (!isHost() || !['lobby', 'result'].includes(phase()) || !(pack?.questions.length >= packRounds(pack?.mode))) return;
+    const qs = (pack.mode === 'talk' ? pickTalks : pickQuestions)(pack.questions, readUsed(storage), random);
     const no = Math.max(doc.g, doc.game?.no ?? 0) + 1;
     newGame(no, qs);
-    doc.game = { no, packId, qs };
+    doc.game = { no, mode: pack.mode, packId, qs };
     commit();
   }
 
@@ -304,7 +378,7 @@ export function createSession({
     const s = playing(), r = doc.next;
     if (!s?.canLock) return;
     value = cleanValue(value);
-    if (value === undefined || (typeof value === 'number') !== (s.kind === 'choice')) return;
+    if (!fits(currentGame(), r, value)) return;
     if (s.kind === 'own' && s.subject === 'me') {
       const text = clean(ownQuestion, QUESTION_MAX);
       if (!text) return;
@@ -323,8 +397,26 @@ export function createSession({
   }
 
   function next() {
-    if (playing()?.stage !== 'reveal') return;
-    doc.next++;
+    const s = playing();
+    if (s?.stage !== 'reveal' && !s?.canNext) return;
+    advance();
+    commit();
+  }
+
+  /** Talk: shows my answer to both. */
+  function open() {
+    const r = doc.next;
+    if (!playing()?.canOpen) return;
+    doc.opened[r] = true;
+    doc.vals[r] = secret[r];
+    commit();
+  }
+
+  /** Talk: moves both on. Ignored just after a round change, when the tap was meant for the previous question. */
+  function skip() {
+    if (!playing()?.canSkip || now() - movedAt < SKIP_GUARD) return;
+    doc.skip[doc.next] = true;
+    advance();
     commit();
   }
 
@@ -332,7 +424,7 @@ export function createSession({
 
   const onVisible = () => { if (document.visibilityState === 'visible') send(); };
   // The same link open in two tabs is one player: follow what the other tab saved.
-  const onStorage = e => { if (e.key === 'spoton:' + key && e.newValue && load()) emit(); };
+  const onStorage = e => { if (e.key === 'jiddrainte:' + key && e.newValue && load()) emit(); };
   const onStatus = s => {
     if (destroyed) return;
     status = s;
@@ -341,7 +433,7 @@ export function createSession({
   };
 
   if (!load()) {
-    doc = { v: 1, id: crypto.randomUUID(), role, n: 0, name: '', partner: null, game: null, ...freshFields(0) };
+    doc = { v: 2, id: crypto.randomUUID(), role, n: 0, name: '', partner: null, game: null, ...freshFields(0) };
     secret = {};
     peer = null;
     save();
@@ -354,13 +446,14 @@ export function createSession({
   globalThis.document?.addEventListener('visibilitychange', onVisible);
   globalThis.window?.addEventListener('storage', onStorage);
 
-  (async () => connect({ key, onDoc: receive, onStatus }))().then(
-    n => { if (destroyed) n.close(); else { net = n; send(); } },
-    () => onStatus('offline'));
+  const attach = n => { if (destroyed) n.close(); else { net = n; send(); } };
+  const link = connect({ key, onDoc: receive, onStatus });
+  if (link instanceof Promise) link.then(attach, () => onStatus('offline'));
+  else attach(link); // solo connects within the call
 
   return {
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    view, setName, start, lock, judge, next,
+    view, setName, start, lock, judge, open, skip, next,
     destroy() {
       destroyed = true;
       clearInterval(timer);
@@ -370,4 +463,47 @@ export function createSession({
       net?.close();
     },
   };
+}
+
+// ---------- solo test mode ----------
+
+/** Both players on one screen: two ordinary sessions joined in memory. */
+export function createSolo({ names, onChange, storage = browserStorage(), ...options }) {
+  const ends = new Set(), queue = [];
+  let delivering = false;
+  function connect({ onDoc, onStatus }) {
+    ends.add(onDoc);
+    onStatus('online');
+    return {
+      send(doc) {
+        for (const to of ends) if (to !== onDoc) queue.push(() => to(structuredClone(doc)));
+        if (delivering) return;
+        delivering = true;
+        try { while (queue.length) queue.shift()(); } finally { delivering = false; }
+      },
+      close: () => ends.delete(onDoc),
+    };
+  }
+  // Only the used question ids outlive the test game.
+  const usedOnly = {
+    getItem: key => (key === USED_KEY ? storage.getItem(key) : null),
+    setItem: (key, value) => { if (key === USED_KEY) storage.setItem(key, value); },
+  };
+  const open = role => createSession({ ...options, key: 'solo', role, connect, storage: usedOnly });
+  const host = open('host'), guest = open('guest');
+  host.setName(names[0]);
+  guest.setName(names[1]);
+
+  let current = host;
+  function active() {
+    if (host.view().phase !== 'play') return (current = host);
+    const turn = [host, guest].find(s => {
+      const { stage, subject, canOpen } = s.view().round ?? {};
+      return stage === 'answer' || canOpen || (stage === 'judge' && subject === 'me');
+    });
+    return (current = turn ?? current); // on a reveal, whoever was active stays
+  }
+  for (const s of [host, guest]) s.subscribe(() => { active(); onChange?.(); });
+
+  return { host, guest, active, destroy() { host.destroy(); guest.destroy(); } };
 }

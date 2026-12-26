@@ -1,64 +1,60 @@
-# Spot On: contract between modules
+# Jiddra inte: contract between modules (v2, replaces Spot On)
 
-Two-player "how well do you know me" quiz. Each player is on their own device. Static site, no build step, no server, no accounts.
-Plain ES modules, relative URLs only (it will be hosted under a sub-path). All content is original: do not copy questions, wording, art or design from any existing quiz product.
-
-    index.html, style.css, app.js   UI (agent UI)
-    net.js, game.js, tests/         sync + rules (agent CORE)
-    questions.js                    content (agent CONTENT)
-    vendor/mqtt.min.js              UMD, global `mqtt` (load with a classic <script> before app.js)
-    vendor/bricolage.woff2          variable font, weight 200-800, latin
+Two-player game "how well do you know me" for a couple or close friends, each on their own device, plus a solo test mode on one screen. Static site, ES modules, no build, relative URLs only. The name stays "Jiddra inte"; ALL OTHER UI and content is in natural, warm, everyday English. All questions, names, art and design are original: never copy from another product.
 
 ## Rules
-- A game is 10 rounds: 8 from a pack, then 2 "write your own". The subject alternates each round, starting with the host (round 0,2,4.. host; 1,3,5.. guest).
-- The SUBJECT answers truthfully about themself; the GUESSER predicts it. Both lock privately; both answers open at the same time.
-- choice: 4 options, match when the index is equal. text: free text, the SUBJECT judges the guess (Count it / Not quite).
-- own (rounds 8, 9): the subject writes a question about themself AND the true answer; then the guesser sees the question and types a guess; the subject judges.
-- Round 4 and 5 are worth 2 points, others 1. Points go to the guesser. Max per player 6 (rounds: 4 single + 1 double).
-- After the verdict either player can press Next and it advances both. After round 9 comes the result screen.
-- Only the host picks a pack and starts, or starts a rematch.
+- 8 rounds: 6 from the pack, then 2 "write your own". Subject alternates, host first (even rounds host, odd rounds guest).
+- ONE PERSON WRITES AT A TIME. First the SUBJECT answers about themself and locks. Only then can the GUESSER lock a guess. Then both answers open together.
+- text (most rounds): free text, the SUBJECT judges the guess. choice: 2-4 options, automatic match.
+- own (rounds 6, 7): the subject writes a question about themself and the true answer; the guesser then guesses; the subject judges.
+- Rounds 2 and 3 are worth 2 points, others 1. Points go to the guesser. Max per player 5, total 10.
+- Either player's Next advances both. Only the host picks pack / starts / rematches.
 
 ## questions.js
-    export const PACKS = [{ id, name, blurb, questions: [{ id, q, options?: [4 strings] }] }]
-No `options` means a text question. `q` is written about the subject with the token {name}, e.g. "What does {name} order at a bakery?". Must read well both as "{name}" = a name; the UI shows the subject the same sentence in second person using a `you` field: { id, q, you, options }. So every question has `q` AND `you` ("What do you order at a bakery?").
-Question ids are unique across all packs (e.g. "food-03").
+    export const PACKS = [{ id, name, blurb, icon /* = id */, adult?: true, questions: [{ id, q, you, options? }] }]
+- `q` is read by the guesser: {name} = the subject; the guesser is "you" ("What does {name} like most about you?").
+- `you` is read by the subject: the subject is "you"; {other} = the guesser ("What do you like most about {other}?").
+- In options, {name} and {other} are those same two people; the UI shows "Me" for whichever is the viewer and the name for the other.
+- Genitive is written "{name}'s" / "{other}'s"; the UI just replaces the token.
+- The special pack id "blandat" is NOT in PACKS: exported as MIXED = { id:'blandat', name, blurb, icon:'blandat' }. It draws from all packs without `adult`.
+- Per pack game: 4 text + 2 choice, each player being subject of 2 text + 1 choice; unseen first; fall back gracefully.
 
-## Sync model (net.js + game.js)
-No authoritative server. Each player owns ONE document, and broadcasts it whole on every change plus every 4 s. Shared state is derived purely from (myDoc, peerDoc), so refreshes, duplicates and reordering are harmless.
+## Sync (net.js, game.js)
+As before: each player broadcasts one document; state is derived from (mine, peer's). A subject's value for round r still enters the broadcast only once BOTH have locked r. Protocol version v:2, topic prefix "jiddrainte/", storage prefix "jiddrainte:", so old rooms never mix with new ones. A guesser's lock that arrives without the subject's lock is ignored.
 
-    Doc = { v:1, id, role:'host'|'guest', n /* increasing revision */, name,
-            partner /* host only: id of the accepted guest, or null */,
-            game /* host only: { no, packId, qs:[8 question ids] } or null */,
-            g /* game number the fields below belong to */,
-            locks:{[r]:true}, vals:{[r]:value}, own:{[r]:questionText}, verdicts:{[r]:bool}, next /* furthest round index this player advanced to, 0..10 */ }
+view is as in v1 (phase, status, me, peer, round, result) with:
+    round.total = 8
+    round.stage: 'wait'   /* I am the guesser and the subject has not locked. question is shown for pack rounds, null for own rounds */
+               | 'answer' /* my turn */ | 'locked' /* I locked, waiting for the guess */ | 'judge' | 'reveal'
+    round.question.options has 2-4 strings, tokens unreplaced; result.rounds[].question/truth/guess: keep q, you, options and raw values so the UI can replace tokens:
+        { kind, subject:'me'|'peer', question:{q,you,options?}, truth, guess /* index or text */, match, points }
+    result.max = 5, percent = (me+peer)/10
 
-- PRIVACY OF ANSWERS: a player's value for round r is put in the broadcast `vals` only once BOTH have locked r. Until then only `locks[r]` goes out. The unsent value is kept locally.
-- own[r] (question text) goes out with the subject's lock. In own rounds the guesser cannot lock before it has arrived.
-- Current round = max(my.next, peer.next). When host.game.no changes, both reset their per-game fields.
-- vals of all past rounds stay in the doc so a lagging player can catch up.
+### Solo test mode, in game.js
+    createSolo({ names:[string,string], onChange }) -> { host, guest /* ordinary sessions on an in-memory transport, nothing sent anywhere, nothing saved except used question ids */, active() /* the session whose turn it is */, destroy() }
+active(): lobby and result: host. Play: the one with stage 'answer'; in 'judge' the subject; in 'reveal' stay with whoever was active just before. Both sessions are named and in the lobby right after creation.
 
-### net.js
-    createRoomKey() -> string            // 16 random bytes, base64url
-    connect({ key, onDoc(doc), onStatus('connecting'|'online'|'offline') }) -> { send(doc), close() }   // async ok
-Connects at once to wss://broker.emqx.io:8084/mqtt and wss://broker.hivemq.com:8884/mqtt (global `mqtt`), online if at least one is up, auto reconnect. Topic = "spoton/" + SHA-256-derived hash of the key. Payload AES-GCM encrypted with a key derived (HKDF) from the room key, fresh random IV each message, topic as additional data. The brokers must never see the key or plaintext. Undecryptable, oversized (>64 KB) or malformed messages are dropped silently. QoS 0, no retain.
+# Addition: second game mode "talk" (open questions)
+Two modes. 'guess' is everything above. 'talk' has no guessing, no judging and no points: both answer the same question, then open the answers one at a time and talk about them.
 
-### game.js
-    createSession({ key, role, connect /* injectable for tests */, storage /* default localStorage */, now, setInterval.. as needed }) -> session
-    session.subscribe(fn)  // called with view on every change; returns unsubscribe
-    session.view()         // see below
-    session.setName(name); session.start(packId) /* host, also rematch */; session.lock(value, ownQuestion?); session.judge(bool); session.next(); session.destroy()
-    loadSaved(key) -> {role,name}|null
-Persists the doc and unsent values under "spoton:<key>" so refresh or reopening the link resumes the same player and role. Remembers used question ids per device ("spoton:used") and prefers unseen ones when picking. Peer docs are untrusted: validate and clamp every field (name 24 chars, text 200, question 160), ignore stale n.
-A guest whose id is not host.partner (someone else took the seat) gets phase 'full'. The host accepts the first guest that has a non-empty name.
-On visibilitychange to visible and on reconnect, resend at once; when a peer comes back or is new, reply at once (no reply storms).
+## Rules (talk)
+- 8 rounds, all from the pack, all free text. No own-question rounds.
+- Both write at the same time, in private. Each locks.
+- When both have locked, the players choose together whose answer opens first: EITHER may open their own at any time. It shows on both screens and they talk, then the other opens. After both are open, either presses Next for both.
+- Either player may skip at any time until BOTH answers are open (also after locking, and after the other has opened). It moves both on and counts as skipped. An answer that was not opened by then is never sent; one already opened stays visible in the recap (mine/theirs, otherwise null).
+- PRIVACY: an answer goes into the broadcast only when its owner opens it (never at lock).
 
-    view = {
-      phase: 'name' | 'waiting' /* no peer yet, or guest waiting for acceptance */ | 'lobby' /* both named; host picks pack */ | 'play' | 'result' | 'full',
-      status, me:{name,role,score}, peer:{name,online,score}|null,       // online = heard within 12 s
-      round:{ index, total:10, points, kind:'choice'|'text'|'own', subject:'me'|'peer',
-              question:{q,you,options?}|null,      // own: q = you = the written text, null until it arrives
-              stage:'answer' | 'locked' /* I locked, peer has not */ | 'judge' /* both open, text/own, no verdict */ | 'reveal',
-              peerLocked, canLock, myValue, peerValue /* null until both open */, match /* bool|null */ },
-      result:{ me, peer, max:6, percent /* (me+peer)/12 rounded */, packName, rounds:[{question text, subject, truth, guess, match, points}] } | null
-    }
-Role comes from the caller: the page creator is host; anyone opening a link with #<key> is guest unless loadSaved says otherwise.
+## talks.js (content)
+    export const TALKS = [{ id, name, blurb, icon /* = id */, adult?: true, questions: [{ id, q }] }]
+    export const TALK_MIX = { id:'talkmix', name, blurb, icon:'talkmix', adult:true }   // draws from all TALKS
+One text `q` shown to both; {other} = the other player's name, "you" = the reader: "What was the first thing you thought when you saw {other}?"
+Pack ids: firstmet, simplehard, awkward, wowshit, hottakes, weird, spicy (adult), afterhours (adult).
+
+## game.js
+- game gains mode:'guess'|'talk' (qs has 8 ids in talk, 6 in guess). session.start(packId) infers the mode from the pack id; ids are unique across PACKS and TALKS.
+- Doc gains opened:{[r]:true} and skip:{[r]:true}. New: session.open(), session.skip().
+- view.mode: 'guess'|'talk'|null. In talk, round = { index, total:8, kind:'talk', question:{q},
+      stage:'answer' | 'locked' /* peer still writing */ | 'open' /* both locked; myOpen, peerOpen, canOpen tell the rest */,
+      peerLocked, canLock, canSkip, myOpen, peerOpen, canOpen, canNext, myValue, peerValue /* null until peerOpen */ }
+- me.score/peer.score are 0 in talk. result in talk = { mode:'talk', packName, rounds:[{ question:{q}, mine, theirs, skipped }] } (in guess, result.mode = 'guess').
+- createSolo active() in talk: host answers, then guest, then whoever has canOpen, otherwise stay.

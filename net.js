@@ -15,10 +15,10 @@ export const createRoomKey = () => toBase64Url(crypto.getRandomValues(new Uint8A
 export async function roomCipher(key) {
   const raw = fromBase64Url(key);
   if (raw.length !== 16) throw new Error('Invalid room key');
-  const hash = await crypto.subtle.digest('SHA-256', new Uint8Array([...utf8.encode('spoton topic v1:'), ...raw]));
-  const topic = 'spoton/' + toBase64Url(new Uint8Array(hash));
+  const hash = await crypto.subtle.digest('SHA-256', new Uint8Array([...utf8.encode('jiddrainte topic v2:'), ...raw]));
+  const topic = 'jiddrainte/' + toBase64Url(new Uint8Array(hash));
   const aes = await crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: utf8.encode('spoton aes-gcm v1') },
+    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: utf8.encode('jiddrainte aes-gcm v2') },
     await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveKey']),
     { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
   const params = iv => ({ name: 'AES-GCM', iv, additionalData: utf8.encode(topic) });
@@ -49,7 +49,7 @@ export async function connect({ key, onDoc, onStatus, brokers = BROKERS }) {
   const links = brokers.map(url => {
     const link = { up: false, failed: false };
     link.client = mqtt.connect(url, {
-      clientId: 'so' + createRoomKey(), clean: true, keepalive: 20,
+      clientId: 'ji' + createRoomKey(), clean: true, keepalive: 20,
       connectTimeout: 10000, reconnectPeriod: 2000, queueQoSZero: false, resubscribe: false,
     });
     link.client.on('connect', () => link.client.subscribe(topic, { qos: 0 }, err => {

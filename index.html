@@ -6,39 +6,34 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884; worker-src blob:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#DDF0E4">
-<title>Spot On</title>
-<meta name="description" content="A game for two about how well you know each other.">
+<meta name="theme-color" content="#A05A65">
+<title>Jiddra inte</title>
+<meta name="description" content="A question game for two. Guess each other's answers, or open up one at a time.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link rel="preload" href="vendor/bricolage.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="vendor/fredoka.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="vendor/figtree.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script src="vendor/mqtt.min.js" defer></script>
 <script src="app.js" type="module"></script>
 </head>
-<body>
+<body data-screen="start">
+<div class="sky" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+
 <header class="bar">
-  <p class="wordmark" id="wordmark">Spot On</p>
+  <p class="wordmark" id="wordmark">Jiddra inte</p>
   <button type="button" class="quiet" id="leave" hidden>Leave game</button>
 </header>
+<p class="banner" id="banner" hidden></p>
 <p class="notice" id="notice" role="status"></p>
 
 <div class="layout">
-  <div class="stage" id="stage" data-mode="logo" role="group" aria-label="Players">
-    <div class="pair">
-      <div class="disc cobalt" id="disc-guest">
-        <span class="fill"></span>
-        <span class="label"><span class="who"></span><span class="score"></span><span class="state"></span></span>
-      </div>
-      <div class="disc coral" id="disc-host">
-        <span class="fill"></span>
-        <span class="lens"></span>
-        <span class="label"><span class="who"></span><span class="score"></span><span class="state"></span></span>
-      </div>
-      <span class="gain" id="gain" aria-hidden="true"></span>
-    </div>
+  <div class="stage" id="stage" aria-hidden="true"></div>
+  <div class="plates" id="plates" role="group" aria-label="Players" hidden>
+    <p class="plate host" id="plate-host"><span class="mark"></span><span class="text"><b class="who"></b><span class="state"></span></span></p>
+    <p class="plate guest" id="plate-guest"><span class="mark"></span><span class="text"><b class="who"></b><span class="state"></span></span></p>
   </div>
   <main id="screen">
-    <noscript><p>Spot On needs JavaScript to run.</p></noscript>
+    <noscript><p class="card">Jiddra inte needs JavaScript to run.</p></noscript>
   </main>
 </div>
 
@@ -46,7 +41,7 @@
 
 <dialog id="leave-dialog" aria-labelledby="leave-title">
   <h2 id="leave-title">Leave this game?</h2>
-  <p>Your place is kept on this device. Open the invite link again to come back.</p>
+  <p id="leave-text"></p>
   <div class="actions">
     <button type="button" class="primary" id="leave-stay">Keep playing</button>
     <button type="button" class="secondary" id="leave-go">Leave game</button>

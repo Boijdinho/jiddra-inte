@@ -10,12 +10,19 @@ export function rng(seed) { // mulberry32
   };
 }
 
-export const PACKS = ['a', 'b'].map(id => ({
-  id, name: 'Pack ' + id, blurb: '',
-  questions: Array.from({ length: 16 }, (_, i) => ({
-    id: `${id}-${i}`, q: `What is {name}'s ${id}${i}?`, you: `What is your ${id}${i}?`,
-    ...(i % 4 ? { options: ['w', 'x', 'y', 'z'] } : {}),
+export const MIXED = { id: 'blandat', name: 'Mixed', blurb: '', icon: 'blandat' };
+export const PACKS = ['a', 'b', 'hot'].map(id => ({ // 12 text and 6 choice each, with 2 to 4 options
+  id, name: 'Pack ' + id, blurb: '', icon: id, ...(id === 'hot' && { adult: true }),
+  questions: Array.from({ length: 18 }, (_, i) => ({
+    id: `${id}-${i}`, q: `What is {name}'s ${id}${i}?`, you: `What is your ${id}${i} to {other}?`,
+    ...(i % 3 === 2 && { options: ['w', 'x', 'y', 'z'].slice(0, 2 + (i % 9 - 2) / 3) }),
   })),
+}));
+
+export const TALK_MIX = { id: 'talkmix', name: 'Talk mix', blurb: '', icon: 'talkmix', adult: true };
+export const TALKS = ['t', 'u'].map(id => ({
+  id, name: 'Talk ' + id, blurb: '', icon: id, ...(id === 'u' && { adult: true }),
+  questions: Array.from({ length: 12 }, (_, i) => ({ id: `${id}-${i}`, q: `What about {other} and ${id}${i}?` })),
 }));
 
 export const memoryStorage = () => {
@@ -72,7 +79,7 @@ export function world({ seed = 1, loss = 0, dup = 0, delay = 0 } = {}) {
     open: (role, storage = memoryStorage(), key = 'room') => {
       const before = new Set(nodes);
       const session = createSession({
-        key, role, connect, storage, packs: PACKS, random, now: () => time,
+        key, role, connect, storage, packs: PACKS, mixed: MIXED, talks: TALKS, talkMix: TALK_MIX, random, now: () => time,
         setInterval: (fn, every) => (timers.set(++id, { fn, every, at: time + every }), id),
         clearInterval: t => timers.delete(t),
       });
@@ -103,7 +110,7 @@ export async function playRound(w, p, r, hit = true, tag = '') {
   const both = [p.host, p.guest];
   await w.until(() => both.every(s => s.view().round?.index === r), 'both in round ' + r);
   const [subject, guesser] = subjectOf(p, r), kind = subject.view().round.kind;
-  const truth = kind === 'choice' ? 1 : `truth-${tag}${r}-end`, guess = kind === 'choice' ? (hit ? 1 : 2) : `guess-${tag}${r}-end`;
+  const truth = kind === 'choice' ? 1 : `truth-${tag}${r}-end`, guess = kind === 'choice' ? (hit ? 1 : 0) : `guess-${tag}${r}-end`;
   subject.lock(truth, kind === 'own' ? `own question ${r}?` : undefined);
   await w.until(() => guesser.view().round.canLock, 'guesser can lock');
   guesser.lock(guess);
@@ -116,7 +123,7 @@ export async function playRound(w, p, r, hit = true, tag = '') {
 }
 
 export async function playGame(w, p, hits = () => true, tag = '') {
-  for (let r = 0; r < 10; r++) {
+  for (let r = 0; r < 8; r++) {
     await playRound(w, p, r, hits(r), tag);
     subjectOf(p, r)[w.random() < 0.5 ? 0 : 1].next();
   }

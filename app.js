@@ -1,29 +1,37 @@
 import { createRoomKey, connect } from './net.js';
-import { createSession, loadSaved } from './game.js';
-import { PACKS } from './questions.js';
+import { createSession, createSolo, loadSaved } from './game.js';
+import { PACKS, MIXED } from './questions.js';
+import { TALKS, TALK_MIX } from './talks.js';
 
 const $ = (id) => document.getElementById(id);
 const screenEl = $('screen');
 const stageEl = $('stage');
 const noticeEl = $('notice');
+const bannerEl = $('banner');
 const liveEl = $('live');
 const leaveButton = $('leave');
 const leaveDialog = $('leave-dialog');
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
 
 const KEY = /^[A-Za-z0-9_-]{22}$/;
 const MAX_NAME = 24;
 const MAX_TEXT = 200;
+const MAX_TALK = 600;
 const MAX_QUESTION = 160;
+const HANDOVER = 1300;
 
-let session = null;
+let session = null; // in solo mode: the player whose turn it is
+let solo = null;
 let unsubscribe = null;
 let roomKey = null;
 let current = { key: null, patch: null }; // the screen on display
 let picking = false; // host is choosing a pack for a rematch
-let shownAt = 0;
+let gameKind = null; // what the host picked in the lobby: 'guess', 'talk' or not yet
+let readyAt = 0; // taps before this are ignored
 let busy = false;
 let noticeTimer = 0;
 let spoken = {}; // what the live region last described
+let opened = new Set(); // letters that have already played their opening
 let wasOnline = false;
 
 /* ---------- helpers ---------- */
@@ -46,15 +54,112 @@ function setText(el, text) {
 }
 
 const clean = (value, max) => value.replace(/\s+/g, ' ').trim().slice(0, max);
-const colour = (role) => (role === 'host' ? 'coral' : 'cobalt');
 const other = (role) => (role === 'host' ? 'guest' : 'host');
-const peerName = (view) => view.peer?.name || 'the other player';
-const upper = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const peerName = (view) => view.peer?.name || 'The other player';
 const points = (n) => (n === 1 ? '1 point' : `${n} points`);
+
+const SVG = 'http://www.w3.org/2000/svg';
+function svg(viewBox, ...shapes) {
+  const el = document.createElementNS(SVG, 'svg');
+  el.setAttribute('viewBox', viewBox);
+  el.setAttribute('aria-hidden', 'true');
+  for (const [tag, props] of shapes) {
+    const shape = document.createElementNS(SVG, tag);
+    for (const [name, value] of Object.entries(props)) shape.setAttribute(name, value);
+    el.append(shape);
+  }
+  return el;
+}
+const drawnIcons = fetch('icons.svg')
+  .then((file) => file.text())
+  .then((text) => new Set(Array.from(text.matchAll(/<symbol id="([^"]+)"/g), (match) => match[1])))
+  .catch(() => null);
+function packIcon(id) {
+  const icon = svg('0 0 64 64', ['use', { href: `icons.svg#${id}` }]);
+  drawnIcons.then((ids) => {
+    if (ids?.size && !ids.has(id)) icon.firstChild.setAttribute('href', 'icons.svg#fallback');
+  });
+  return icon;
+}
+const heartIcon = () => svg('0 0 24 24', ['path', { d: 'M12 21C-2 11 4 2 8 3c2 0 4 2 4 4 0-2 2-4 4-4 4-1 10 8-4 18Z', fill: '#FFF1DC' }]);
+
+/* The two circles: each player is one, and they meet when the answers do. The guest's has a paper edge. */
+function scallop(cx, cy, r, bumps = 22) {
+  const at = (i) => {
+    const a = (i / bumps) * Math.PI * 2;
+    return `${(cx + Math.cos(a) * r).toFixed(1)} ${(cy + Math.sin(a) * r).toFixed(1)}`;
+  };
+  const b = (r * Math.sin(Math.PI / bumps)).toFixed(1);
+  return `M${at(0)}${Array.from({ length: bumps }, (_, i) => `A${b} ${b} 0 0 1 ${at(i + 1)}`).join('')}Z`;
+}
+
+/** `gap` is the distance between the centres, up to 176. Below 160 the circles overlap. */
+function rings(gap, { kind = '', words = [] } = {}) {
+  const r = 80;
+  const half = gap / 2;
+  const art = svg('0 0 340 180',
+    ['circle', { class: 'ring-host', cx: 170 - half, cy: 90, r }],
+    ['path', { class: 'ring-guest', d: scallop(170 + half, 90, r) }]);
+  art.setAttribute('class', `rings ${kind}`);
+  const put = (tag, props, text) => {
+    const el = document.createElementNS(SVG, tag);
+    for (const [name, value] of Object.entries(props)) el.setAttribute(name, value);
+    if (text) el.textContent = text;
+    art.append(el);
+  };
+  if (gap < 2 * r) {
+    const y = Math.sqrt(r * r - half * half);
+    put('path', { class: 'ring-both', d: `M170 ${90 - y}A${r} ${r} 0 0 1 170 ${90 + y}A${r} ${r} 0 0 1 170 ${90 - y}Z` });
+    const size = Math.min(2.6, (r - half) / 14);
+    if (size > 0.6) put('path', { class: 'ring-heart', d: 'M0 9C-13 0-11-9-5-9-2-9 0-6 0-4 0-6 2-9 5-9 11-9 13 0 0 9Z', transform: `translate(170 90) scale(${size.toFixed(2)})` });
+  }
+  words.forEach((word, i) => put('text', { class: 'ring-word', x: 170 + (i ? 1 : -1) * (half + 22), y: 98, 'text-anchor': 'middle' }, word));
+  return art;
+}
+
+const underline = () => {
+  const line = svg('0 0 200 12', ['path', { d: 'M3 8C50 2 130 1 197 5', fill: 'none', stroke: 'currentColor', 'stroke-width': 4, 'stroke-linecap': 'round' }]);
+  line.setAttribute('preserveAspectRatio', 'none');
+  return line;
+};
+const pencilIcon = () => svg('0 0 40 40',
+  ['path', { d: 'M4 35h30', stroke: '#B98C7C', 'stroke-width': 3, 'stroke-linecap': 'round', 'stroke-dasharray': '1 6' }],
+  ['path', { class: 'tip', d: 'M4 31l2-8L19 6l6 5-13 17Z', fill: '#D2321F', stroke: '#D2321F', 'stroke-width': 2, 'stroke-linejoin': 'round' }]);
+
+/** Swaps {name}/{other} for real names, in one pass so a name can never act as a token. */
+const fill = (text, names) => String(text).replace(/\{(name|other)\}/g, (_, who) => names[who]);
+
+function namesFor(view, subject, viewer = view.me.name) {
+  // {name} is the subject and {other} the guesser.
+  return subject === 'me' ? { name: viewer, other: peerName(view) } : { name: peerName(view), other: viewer };
+}
+
+function questionText({ kind, question, subject }, view) {
+  if (!question) return '';
+  if (kind === 'own') return question.q;
+  if (kind === 'talk') return fill(question.q, { name: view.me.name, other: peerName(view) });
+  return fill(subject === 'me' ? question.you : question.q, namesFor(view, subject));
+}
+
+/** `viewer` is what to call the person looking at the screen: "Me" when choosing, their name once answers are shown. */
+function optionText(option, subject, view, viewer) {
+  const names = namesFor(view, subject, viewer);
+  const real = namesFor(view, subject);
+  // "Me's" is no word, so a genitive keeps the real name.
+  return String(option).replace(/\{(name|other)\}('s)?/g, (_, who, s) => (s ? `${real[who]}'s` : names[who]));
+}
+
+function answerText(value, round, view, byMe) {
+  if (typeof value === 'number') {
+    const option = round.question?.options?.[value];
+    return option === undefined ? '' : optionText(option, round.subject, view, view.me.name);
+  }
+  return value === null || value === undefined ? '' : String(value);
+}
 
 // One tap, one action. Also ignores a second tap that lands on a screen that just appeared.
 function act(fn) {
-  if (busy || performance.now() - shownAt < 350) return;
+  if (busy || performance.now() < readyAt) return;
   busy = true;
   setTimeout(() => { busy = false; }, 400);
   fn();
@@ -79,102 +184,64 @@ function nameField(value = '') {
 }
 
 const errorLine = () => h('p', { class: 'error', role: 'alert' });
+const card = (...nodes) => h('section', { class: 'card' }, ...nodes);
 
-function questionText(question, subject, view) {
-  if (!question) return '';
-  if (typeof question === 'string') return question;
-  if (subject === 'me') return question.you || question.q;
-  return question.q.replaceAll('{name}', () => peerName(view));
+/* ---------- the players at the top ---------- */
+
+const EMPTY = Array(8).fill(null);
+const initial = (name) => (Array.from(name)[0] || '').toUpperCase();
+
+function paintPlayer(role, { who, mark, state = '', absent = false }) {
+  const plate = $(`plate-${role}`);
+  setText(plate.querySelector('.who'), who);
+  setText(plate.querySelector('.state'), state);
+  setText(plate.querySelector('.mark'), mark);
+  plate.classList.toggle('absent', absent);
 }
-
-function answerText(value, options) {
-  if (typeof value === 'number') return options?.[value] ?? '';
-  return value === null || value === undefined ? '' : String(value);
-}
-
-/* ---------- the two circles ---------- */
-
-// Distance between two unit-diameter circles that share `share` of their area.
-function distanceFor(share) {
-  let near = 0;
-  let far = 1;
-  for (let i = 0; i < 30; i += 1) {
-    const d = (near + far) / 2;
-    const overlap = (2 / Math.PI) * (Math.acos(d) - d * Math.sqrt(1 - d * d));
-    if (overlap > share) near = d; else far = d;
-  }
-  return near;
-}
-
-function paintDisc(role, { who = '', score = '', state = '', full = false, absent = false }) {
-  const disc = $(`disc-${role}`);
-  disc.classList.toggle('full', full);
-  disc.classList.toggle('absent', absent);
-  setText(disc.querySelector('.who'), who);
-  setText(disc.querySelector('.score'), score);
-  setText(disc.querySelector('.state'), state);
-}
-
-function paintStage(mode, discs, gain = '') {
-  if (stageEl.dataset.mode !== mode) stageEl.dataset.mode = mode;
-  paintDisc('host', discs.host);
-  paintDisc('guest', discs.guest);
-  setText($('gain'), gain);
-  const decorative = mode === 'logo' || mode === 'result';
-  if (decorative) stageEl.setAttribute('aria-hidden', 'true');
-  else stageEl.removeAttribute('aria-hidden');
-}
-
-const paintLogo = () => paintStage('logo', { host: { who: 'Spot', full: true }, guest: { who: 'On', full: true } });
 
 function playState(view, mine) {
   const { round, peer } = view;
-  const locked = mine
-    ? round.stage !== 'answer'
-    : round.peerLocked || round.stage === 'judge' || round.stage === 'reveal';
+  if (round.kind === 'talk') return talkState(view, mine);
   const isSubject = (round.subject === 'me') === mine;
-  let state = '';
-  if (round.stage === 'judge') state = isSubject ? 'Judging' : 'Guessed';
-  else if (round.stage === 'reveal') state = '';
-  else if (locked) state = 'Locked in';
-  else if (!mine && !peer?.online) state = 'Away';
-  else if (round.kind === 'own' && isSubject) state = 'Writing';
-  else if (round.kind === 'own' && !round.question) state = 'Waiting';
-  else state = isSubject ? 'Answering' : 'Guessing';
-  return { full: locked, state };
+  const { stage } = round;
+  if (stage === 'judge') return { state: isSubject ? 'Judging' : 'Locked in' };
+  if (stage === 'reveal') return {};
+  const subjectLocked = stage === 'locked' || (stage === 'answer' && round.subject === 'peer');
+  if (isSubject && subjectLocked) return { state: 'Locked in' };
+  if (!mine && !solo && !peer?.online) return { state: 'Away' };
+  if (isSubject) return { state: 'Answering' };
+  return { state: subjectLocked ? 'Guessing' : 'Waiting' };
 }
 
-function updateStage(view) {
-  const mine = view.me.role;
-  const theirs = other(mine);
-  const { phase, round, peer } = view;
+function talkState(view, mine) {
+  const { round, peer } = view;
+  if (round.stage === 'open') return { state: (mine ? round.myOpen : round.peerOpen) ? 'Opened' : 'Sealed' };
+  if (mine ? round.stage === 'locked' : round.peerLocked) return { state: 'Locked in' };
+  return { state: !mine && !solo && !peer?.online ? 'Away' : 'Writing' };
+}
 
-  if (phase === 'name') return paintLogo();
-  if (phase === 'full') {
-    return paintStage('near', { host: { who: 'Taken', full: true }, guest: { who: 'Taken', full: true } });
-  }
-  if (phase === 'result') {
-    const share = Math.min(0.93, Math.max(0, view.result.percent / 100));
-    stageEl.style.setProperty('--apart', String(distanceFor(share) / 2));
-    return paintStage('result', { host: { full: true }, guest: { full: true } });
-  }
-  if (phase === 'waiting') {
-    return paintStage('apart', {
-      [mine]: { who: 'You', full: true },
-      [theirs]: { who: peer?.name || 'Not here yet', absent: true },
-    });
-  }
-  if (phase === 'lobby') {
-    return paintStage('apart', {
-      [mine]: { who: 'You', full: true },
-      [theirs]: { who: peerName(view), full: true },
-    });
-  }
-  const mode = { judge: 'near', reveal: round.match ? 'match' : 'miss' }[round.stage] || 'apart';
-  return paintStage(mode, {
-    [mine]: { who: 'You', score: String(view.me.score), ...playState(view, true) },
-    [theirs]: { who: peerName(view), score: String(peer?.score ?? 0), ...playState(view, false) },
-  }, round.stage === 'reveal' && round.match ? `+${round.points}` : '');
+function updatePlayers(view) {
+  const { phase, round, peer, me } = view;
+  const mine = me.role;
+  const theirs = other(mine);
+  const invited = phase === 'name' || phase === 'full';
+  $('plates').hidden = invited;
+  stageEl.hidden = !invited;
+  if (invited) return;
+  const absent = phase === 'waiting';
+  const name = absent ? peer?.name || 'Not here yet' : peerName(view);
+  const guessing = phase === 'play' && round.kind !== 'talk';
+  paintPlayer(mine, {
+    who: solo ? me.name : 'You',
+    mark: guessing ? String(me.score) : initial(me.name || 'You'),
+    ...(phase === 'play' && playState(view, true)),
+  });
+  paintPlayer(theirs, {
+    who: name,
+    mark: guessing ? String(peer?.score ?? 0) : absent ? '?' : initial(name),
+    ...(phase === 'play' && playState(view, false)),
+    absent,
+  });
 }
 
 /* ---------- screens ---------- */
@@ -216,12 +283,16 @@ function startScreen() {
   };
 
   return {
-    nodes: [h('div', { class: 'start' },
-      h('h1', { class: 'sr', tabindex: '-1' }, 'Spot On'),
-      h('p', { class: 'lede' }, 'A game for two. One of you answers a question truthfully, the other guesses what they said.'),
+    nodes: [h('div', { class: 'hero' },
+      h('p', { class: 'label' }, 'A question game for two'),
+      h('h1', { tabindex: '-1' }, 'So you think you ', h('span', { class: 'marked' }, 'know me?', underline())),
+      h('p', { class: 'lede' }, 'Answer in secret, then find out. Guess what the other one said, or open up one answer at a time.'),
       h('form', { onsubmit: create, novalidate: true },
         name.label, nameError,
-        h('button', { type: 'submit', class: 'primary' }, 'Create a game')),
+        h('div', { class: 'actions' },
+          h('button', { type: 'submit', class: 'primary' }, 'Start a game'),
+          button('Try it solo', () => openSolo(clean(name.input.value, MAX_NAME)), 'secondary'))),
+      h('p', { class: 'note' }, 'solo = you play both parts, right here'),
       h('form', { class: 'join', onsubmit: join, novalidate: true },
         h('div', { class: 'inline' },
           h('label', { class: 'field' }, h('span', {}, 'Got an invite link?'), link),
@@ -245,20 +316,19 @@ function nameScreen(view) {
     act(() => session.setName(value));
   };
   return {
-    nodes: [h('div', { class: 'start' },
-      h('div', { class: 'stack' },
-        h('h2', { tabindex: '-1' }, guest ? 'You are invited to play' : 'Who is playing?'),
-        h('p', { class: 'lede' }, 'One of you answers a question truthfully, the other guesses what they said. You take turns for 10 rounds.')),
+    nodes: [card(
+      h('h2', { tabindex: '-1' }, guest ? 'You are invited to play' : 'Who is playing?'),
+      h('p', { class: 'lede' }, '8 questions, each on your own screen. Answer in secret, then find out what the other one said.'),
       h('form', { onsubmit: submit, novalidate: true },
         name.label, error,
-        h('button', { type: 'submit', class: 'primary' }, guest ? 'Join' : 'Continue')))],
+        h('button', { type: 'submit', class: 'primary wide' }, guest ? 'Join the game' : 'Continue')))],
   };
 }
 
 function waitingScreen(view) {
   if (view.me.role === 'guest') {
     return {
-      nodes: [h('div', { class: 'stack' },
+      nodes: [card(
         h('h2', { tabindex: '-1' }, 'Looking for the other player'),
         h('p', { class: 'lede' }, 'Keep this page open. You get in as soon as they have the game open too.'))],
     };
@@ -286,122 +356,209 @@ function waitingScreen(view) {
   const share = typeof navigator.share === 'function' && h('button', {
     type: 'button',
     class: 'secondary',
-    onclick: () => navigator.share({ title: 'Spot On', text: 'How well do you know me?', url }).catch(() => {}),
+    onclick: () => navigator.share({ title: 'Jiddra inte', text: 'So you think you know me? Come and play.', url }).catch(() => {}),
   }, 'Share');
   return {
-    nodes: [h('div', { class: 'start' },
-      h('div', { class: 'stack' },
-        h('h2', { tabindex: '-1' }, 'Invite the other player'),
-        h('p', { class: 'lede' }, 'Send them this link. They open it on their own phone or computer, and you each play on your own screen.')),
+    nodes: [card(
+      h('h2', { tabindex: '-1' }, 'Invite your other half'),
+      h('p', { class: 'lede' }, 'Send them this link. They open it on their own phone or computer, and you each play on your own screen.'),
       h('label', { class: 'field' }, h('span', {}, 'Invite link'), link),
       h('div', { class: 'actions' }, copy, share),
-      h('p', { class: 'soft small' }, 'Only send it to one person. The game has room for two.'))],
+      h('p', { class: 'soft small' }, 'Only send it to one person. The game only has room for two.'))],
   };
 }
 
-function packPicker(title, intro, startLabel, onBack) {
-  const list = h('fieldset', { class: 'choices' },
-    h('legend', { class: 'sr' }, 'Question packs'),
-    ...PACKS.map((pack, i) => {
-      const input = h('input', { type: 'radio', name: 'pack', value: pack.id });
-      input.checked = i === 0;
-      return h('label', { class: 'choice' }, input,
-        h('span', {}, h('b', {}, pack.name), h('i', {}, pack.blurb)));
-    }));
-  const start = button(startLabel, () => {
+const KINDS = {
+  guess: {
+    name: 'Guess me',
+    blurb: 'One of you answers, the other guesses. Points for every match.',
+    intro: '6 questions from the pack, then you each write your own.',
+    icon: 'mode-guess',
+    strip: 'tomato',
+    mix: MIXED,
+    packs: PACKS,
+    moods: [
+      { name: 'Easy does it', strip: 'green', ids: ['vemavoss', 'trams', 'asikter', 'mat', 'film'] },
+      { name: 'You and me', strip: 'blush', ids: ['vartforsta', 'nostalgi', 'framtid', 'aventyr', 'distans'] },
+      { name: 'Later that night', strip: 'plum', ids: ['djupt', 'tankom', 'hemligheter', 'rodaflaggor', 'nattlampan'] },
+    ],
+  },
+  talk: {
+    name: 'Spill it',
+    blurb: 'You both answer the same question, then open up one at a time.',
+    intro: '8 open questions. No points, just the two of you.',
+    icon: 'mode-talk',
+    strip: 'plum',
+    mix: TALK_MIX,
+    packs: TALKS,
+    moods: [
+      { name: 'About us', strip: 'tomato', ids: ['firstmet', 'momentknew', 'youreyes', 'ushonestly'] },
+      { name: 'Easy to start', strip: 'green', ids: ['simplehard', 'weird', 'hottakes'] },
+      { name: 'Say it out loud', strip: 'blush', ids: ['awkward', 'wowshit'] },
+      { name: 'After dark, 18+', strip: 'plum', ids: [], adult: true },
+    ],
+  },
+};
+
+function kindPicker(title, intro, onBack) {
+  return [
+    h('div', { class: 'intro' }, h('h2', { tabindex: '-1' }, title), intro,
+      onBack && h('button', { type: 'button', class: 'quiet', onclick: () => act(onBack) }, 'Back to the result')),
+    h('div', { class: 'kinds' }, ...Object.entries(KINDS).map(([id, kind]) =>
+      h('button', { type: 'button', class: `kind ${kind.strip}`, onclick: () => act(() => { gameKind = id; render(session.view()); }) },
+        h('span', { class: 'art' }, packIcon(kind.icon)),
+        h('span', { class: 'words' }, h('b', {}, kind.name), h('i', {}, kind.blurb))))),
+  ];
+}
+
+function packPicker() {
+  const kind = KINDS[gameKind];
+  const start = button('', () => {
     const id = list.querySelector('input:checked')?.value;
     if (!id) return;
     picking = false;
     session.start(id);
-    render(session.view());
+    if (session) render(session.view());
   });
+  start.classList.add('wide');
+  const label = (pack) => setText(start, `Start with ${pack.name}`);
+  const tile = (pack, strip) => {
+    const input = h('input', { type: 'radio', name: 'pack', value: pack.id, onchange: () => label(pack) });
+    input.checked = pack === kind.mix;
+    return h('label', { class: `pack ${strip}${pack === kind.mix ? ' mixed' : ''}` }, input,
+      h('span', { class: 'face' },
+        h('span', { class: 'art' }, packIcon(pack.icon || pack.id)),
+        h('span', { class: 'words' }, h('b', {}, pack.name), h('i', {}, pack.blurb)),
+        pack.adult && h('small', { class: 'adult' }, '18+')));
+  };
+  // Adult packs go to the adult group if there is one, unknown packs to the last ordinary group.
+  const dark = kind.moods.find((mood) => mood.adult);
+  const moodOf = (pack) => (pack.adult && dark)
+    || kind.moods.find((mood) => mood.ids.includes(pack.id))
+    || kind.moods.findLast((mood) => !mood.adult);
+  const groups = kind.moods
+    .map((mood) => ({ ...mood, packs: kind.packs.filter((pack) => moodOf(pack) === mood) }))
+    .filter((mood) => mood.packs.length);
+  const list = h('fieldset', { class: 'moods' },
+    h('legend', { class: 'sr' }, 'Question packs'),
+    h('div', { class: 'packs' }, tile(kind.mix, kind.strip)),
+    ...groups.map((mood) => h('div', { role: 'group', 'aria-label': mood.name },
+      h('h3', {}, mood.name),
+      h('div', { class: 'packs' }, ...mood.packs.map((pack) => tile(pack, mood.strip))))));
+  label(kind.mix);
   return [
-    h('div', { class: 'stack' }, h('h2', { tabindex: '-1' }, title), intro),
+    h('div', { class: 'intro' }, h('h2', { tabindex: '-1' }, kind.name), h('p', { class: 'lede' }, kind.intro),
+      h('button', { type: 'button', class: 'quiet', onclick: () => act(() => { gameKind = null; render(session.view()); }) }, 'Switch game')),
     list,
-    h('div', { class: 'dock' }, h('div', { class: 'actions' },
-      onBack && button('Back to result', onBack, 'secondary'), start)),
+    h('div', { class: 'dock' }, start),
   ];
 }
 
 function lobbyScreen(view) {
   if (view.me.role === 'host') {
+    if (gameKind) return { nodes: packPicker() };
     const intro = h('p', { class: 'lede' });
-    const patch = (v) => setText(intro, `${upper(peerName(v))} is here. You play 8 questions from the pack, then write one each.`);
+    const patch = (v) => setText(intro, solo ? 'You play both parts, one at a time.' : `${peerName(v)} is here.`);
     patch(view);
-    return { nodes: packPicker('Pick a question pack', intro, 'Start game'), patch };
+    return { nodes: kindPicker('What are you two playing?', intro), patch };
   }
   const title = h('h2', { tabindex: '-1' });
-  const patch = (v) => setText(title, `${upper(peerName(v))} is choosing the questions`);
+  const patch = (v) => setText(title, `${peerName(v)} is picking tonight's game`);
   patch(view);
   return {
-    nodes: [h('div', { class: 'stack' }, title,
-      h('p', { class: 'lede' }, 'You play 8 questions from a pack, then write one each. Rounds 5 and 6 count double.'))],
+    nodes: [card(title,
+      h('p', { class: 'lede' }, 'You either guess each other\'s answers or open up about the same question. 8 rounds, no rush.'))],
     patch,
   };
 }
 
 function roundHead(view) {
   const { round } = view;
-  const subjectRole = round.subject === 'me' ? view.me.role : other(view.me.role);
-  let task;
-  if (round.stage === 'judge' || round.stage === 'reveal') {
-    task = round.subject === 'me' ? 'This one was about you' : `This one was about ${peerName(view)}`;
-  } else if (round.stage === 'locked') {
-    task = round.subject === 'me' ? 'This one is about you' : `This one is about ${peerName(view)}`;
-  } else if (round.subject === 'me') {
-    task = 'This one is about you. Answer truthfully.';
-  } else {
-    task = `This one is about ${peerName(view)}. Guess their answer.`;
-  }
+  const name = peerName(view);
+  const mine = round.subject === 'me';
+  const turn = {
+    answer: mine ? 'Your turn: answer about yourself' : `Guess what ${name} answered`,
+    wait: `${name}'s turn`,
+    locked: `${name} is guessing`,
+    judge: mine ? 'You decide' : `${name} decides`,
+    reveal: mine ? 'This one was about you' : `This one was about ${name}`,
+  }[round.stage];
+  const role = mine ? view.me.role : other(view.me.role);
+  // Colour follows whoever is up: the subject, except while someone is guessing.
+  const up = round.stage === 'locked' ? other(view.me.role) : round.stage === 'answer' ? view.me.role : role;
   return [
     h('div', { class: 'meta' },
+      h('span', { class: 'dots', 'aria-hidden': 'true' }, ...EMPTY.map((_, i) => h('i', { class: i < round.index ? 'done' : i === round.index ? 'now' : '' }))),
       h('span', {}, `Round ${round.index + 1} of ${round.total}`),
-      round.points > 1 && h('span', { class: 'double' }, 'Double points')),
-    h('p', { class: `task ${colour(subjectRole)}` }, task),
+      round.points > 1 && h('span', { class: 'double' }, 'Counts double')),
+    h('p', { class: `turn ${up}` }, turn),
   ];
 }
 
-const questionHeading = (view) =>
-  h('h2', { tabindex: '-1', id: 'question' }, questionText(view.round.question, view.round.subject, view));
+const questionHeading = (view) => h('h2', { tabindex: '-1', id: 'question' }, questionText(view.round, view));
+
+const pencilLine = (text) => h('p', { class: 'pencil' }, pencilIcon(), text);
+
+function waitScreen(view) {
+  const { round } = view;
+  const own = round.kind === 'own';
+  const line = h('span');
+  const patch = (v) => {
+    const name = peerName(v);
+    if (!v.peer?.online) setText(line, `${name} is away for a moment. The game waits.`);
+    else if (own) setText(line, `${name} is writing a question for you`);
+    else setText(line, round.kind === 'choice' ? `${name} is picking an answer` : `${name} is writing an answer`);
+  };
+  patch(view);
+  return {
+    nodes: [card(...roundHead(view),
+      round.question ? questionHeading(view) : h('h2', { tabindex: '-1' }, 'A question of their own is on its way'),
+      pencilLine(line),
+      h('p', { class: 'soft' }, 'Then it is your turn to guess.'))],
+    patch,
+  };
+}
+
+// Enter moves on instead of locking, so nothing is sent by accident.
+function enterMovesTo(field, next) {
+  field.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      next.focus();
+    }
+  });
+}
 
 function answerScreen(view) {
   const { round } = view;
   const mine = round.subject === 'me';
-
   if (round.kind === 'own' && mine) return writeOwnScreen(view);
-  if (round.kind === 'own' && !round.question) {
-    return {
-      nodes: [...roundHead(view), h('div', { class: 'stack' },
-        h('h2', { tabindex: '-1' }, `${upper(peerName(view))} is writing a question for you`),
-        h('p', { class: 'lede' }, 'It is about them, and only they know the answer. You guess when it arrives.'))],
-    };
-  }
 
+  const name = peerName(view);
   const error = errorLine();
+  const lock = h('button', { type: 'submit', class: 'primary wide' }, mine ? 'Lock my answer' : 'Lock my guess');
   let body;
   let read;
   if (round.kind === 'choice') {
     body = h('fieldset', { class: 'choices', 'aria-labelledby': 'question' },
       ...round.question.options.map((option, i) =>
         h('label', { class: 'choice' },
-          h('input', { type: 'radio', name: 'answer', value: i }), h('span', {}, option))));
+          h('input', { type: 'radio', name: 'answer', value: i }),
+          h('span', {}, optionText(option, round.subject, view, 'Me')))));
     read = () => {
       const picked = body.querySelector('input:checked');
       return picked ? Number(picked.value) : null;
     };
   } else {
-    const input = h('input', { type: 'text', maxlength: MAX_TEXT, autocomplete: 'off', enterkeyhint: 'done', 'aria-describedby': 'question' });
-    body = h('div', { class: 'choices' },
-      h('label', { class: 'field' }, h('span', {}, mine ? 'Your answer' : `What would ${peerName(view)} say?`), input,
-        h('small', {}, mine
-          ? `You decide afterwards if ${peerName(view)} was close enough.`
-          : `${upper(peerName(view))} decides if you were close enough.`)));
+    const input = h('textarea', { rows: 3, maxlength: MAX_TEXT, enterkeyhint: 'done', 'aria-describedby': 'question' });
+    enterMovesTo(input, lock);
+    body = h('label', { class: 'field' }, h('span', {}, mine ? 'Your answer' : 'Your guess'), input,
+      h('small', {}, mine ? `${name} guesses once you have locked it.` : `${name} decides if you were close enough.`));
     read = () => clean(input.value, MAX_TEXT) || null;
   }
-  const lock = h('button', { type: 'submit', class: 'primary' }, mine ? 'Lock in my answer' : 'Lock in my guess');
   const form = h('form', {
     novalidate: true,
-    class: 'round',
+    oninput: () => { error.textContent = ''; },
     onsubmit: (event) => {
       event.preventDefault();
       if (lock.disabled) return;
@@ -412,27 +569,22 @@ function answerScreen(view) {
       }
       act(() => session.lock(value));
     },
-  }, body, h('div', { class: 'dock' }, error, lock));
-  form.addEventListener('input', () => { error.textContent = ''; });
+  }, body, error, lock);
   const patch = (v) => { lock.disabled = v.round.canLock === false; };
   patch(view);
-  return { nodes: [...roundHead(view), questionHeading(view), form], patch };
+  return { nodes: [card(...roundHead(view), questionHeading(view), form)], patch };
 }
 
 function writeOwnScreen(view) {
-  const question = h('textarea', { rows: 2, maxlength: MAX_QUESTION, enterkeyhint: 'next', placeholder: 'What did I want to be when I was seven?' });
+  const name = peerName(view);
+  const question = h('textarea', { class: 'short', rows: 2, maxlength: MAX_QUESTION, enterkeyhint: 'next', placeholder: 'What did I want to be when I was seven?' });
   const answer = h('input', { type: 'text', maxlength: MAX_TEXT, autocomplete: 'off', enterkeyhint: 'done' });
   const error = errorLine();
-  question.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.isComposing) {
-      event.preventDefault();
-      answer.focus();
-    }
-  });
-  const send = h('button', { type: 'submit', class: 'primary' }, `Send question to ${peerName(view)}`);
+  const lock = h('button', { type: 'submit', class: 'primary wide' }, 'Lock question and answer');
+  enterMovesTo(question, answer);
+  enterMovesTo(answer, lock);
   const form = h('form', {
     novalidate: true,
-    class: 'round',
     oninput: () => { error.textContent = ''; },
     onsubmit: (event) => {
       event.preventDefault();
@@ -446,56 +598,54 @@ function writeOwnScreen(view) {
       act(() => session.lock(a, q));
     },
   },
-  h('div', { class: 'choices' },
-    h('label', { class: 'field' }, h('span', {}, 'Your question'), question),
-    h('label', { class: 'field' }, h('span', {}, 'The true answer'), answer,
-      h('small', {}, `${upper(peerName(view))} sees the question now and the answer after guessing.`))),
-  h('div', { class: 'dock' }, error, send));
-  return { nodes: [...roundHead(view), h('h2', { tabindex: '-1' }, 'Write a question about yourself'), form] };
+  h('label', { class: 'field' }, h('span', {}, 'Your question'), question),
+  h('label', { class: 'field' }, h('span', {}, 'The true answer'), answer,
+    h('small', {}, `${name} sees the question now, and the answer after guessing.`)),
+  error, lock);
+  return { nodes: [card(...roundHead(view), h('h2', { tabindex: '-1' }, 'Write a question about yourself'), form)] };
+}
+
+function letter(role, label, text) {
+  return h('div', { class: `letter ${role}` }, h('dt', {}, label), h('dd', {}, text),
+    h('span', { class: 'flap', 'aria-hidden': 'true' }, heartIcon()));
 }
 
 function lockedScreen(view) {
-  const { round } = view;
-  const mine = round.subject === 'me';
-  const line = h('p', { class: 'lede' });
-  const patch = (v) => {
-    const name = upper(peerName(v));
-    if (!v.peer?.online) setText(line, `${name} is away. Your answer is saved.`);
-    else setText(line, mine ? `Waiting for ${peerName(v)} to guess.` : `Waiting for ${peerName(v)} to answer.`);
-  };
+  const line = h('span');
+  const patch = (v) => setText(line, v.peer?.online
+    ? `${peerName(v)} is guessing what you said`
+    : `${peerName(v)} is away for a moment. Your answer is saved.`);
   patch(view);
   return {
-    nodes: [...roundHead(view), questionHeading(view),
-      h('dl', { class: 'answers' },
-        said(view.me.role, mine ? 'Your answer' : 'Your guess', answerText(round.myValue, round.question?.options))),
-      h('div', { class: 'dock' }, line)],
+    nodes: [card(...roundHead(view), questionHeading(view),
+      h('dl', { class: 'letters' }, letter(view.me.role, 'You answered', answerText(view.round.myValue, view.round, view, true))),
+      pencilLine(line))],
     patch,
   };
 }
 
-const said = (role, label, text) =>
-  h('div', { class: `said ${colour(role)}` }, h('dt', {}, label), h('dd', {}, text));
-
-function bothAnswers(view) {
+function bothLetters(view) {
   const { round } = view;
-  const options = round.question?.options;
   const mine = round.subject === 'me';
-  const my = said(view.me.role, mine ? 'Your answer' : 'Your guess', answerText(round.myValue, options));
-  const theirs = said(other(view.me.role), mine ? `${upper(peerName(view))} guessed` : `${upper(peerName(view))} answered`,
-    answerText(round.peerValue, options));
-  return h('dl', { class: 'answers' }, ...(mine ? [my, theirs] : [theirs, my]));
+  const name = peerName(view);
+  const my = letter(view.me.role, mine ? 'You answered' : 'You guessed', answerText(round.myValue, round, view, true));
+  const theirs = letter(other(view.me.role), mine ? `${name} guessed` : `${name} answered`, answerText(round.peerValue, round, view, false));
+  // Text rounds open at judging, choice rounds at the reveal. Only the first time.
+  const fresh = !opened.has(round.index);
+  opened.add(round.index);
+  return h('dl', { class: fresh ? 'letters fresh' : 'letters' }, ...(mine ? [my, theirs] : [theirs, my]));
 }
 
 function judgeScreen(view) {
   const mine = view.round.subject === 'me';
+  const name = peerName(view);
   return {
-    nodes: [...roundHead(view),
-      h('h2', { tabindex: '-1' }, mine ? `Is ${peerName(view)} close enough?` : `${upper(peerName(view))} is judging your guess`),
-      h('p', { class: 'asked' }, questionText(view.round.question, view.round.subject, view)),
-      bothAnswers(view),
-      mine && h('div', { class: 'dock' }, h('div', { class: 'actions' },
-        button('Not quite', () => session.judge(false), 'secondary'),
-        button('Count it', () => session.judge(true))))],
+    nodes: [card(...roundHead(view), questionHeading(view), bothLetters(view),
+      mine
+        ? h('div', { class: 'actions' },
+          button('Count it', () => session.judge(true)),
+          button('Nope, jiddra inte', () => session.judge(false), 'secondary'))
+        : pencilLine(`${name} is judging your guess`))],
   };
 }
 
@@ -503,81 +653,238 @@ function revealScreen(view) {
   const { round } = view;
   const mine = round.subject === 'me';
   const name = peerName(view);
+  let title;
   let outcome;
-  if (round.match) outcome = mine ? `${upper(name)} knew that about you and gets ${points(round.points)}.` : `You get ${points(round.points)}.`;
-  else outcome = mine ? `${upper(name)} guessed something else.` : `${upper(name)} had another answer.`;
+  if (round.match) {
+    title = mine ? `${name} knows you` : 'You got it!';
+    outcome = `${points(round.points)} to ${mine ? name : 'you'}.`;
+  } else {
+    title = mine ? 'Not this time' : 'Jiddra inte!';
+    outcome = `No points${mine ? ` for ${name}` : ''} this round.`;
+  }
   const last = round.index + 1 >= round.total;
   return {
-    nodes: [...roundHead(view),
-      h('h2', { class: 'verdict', tabindex: '-1' }, round.match ? 'Spot on' : 'Not this time'),
+    nodes: [card(...roundHead(view),
+      rings(round.match ? 84 : 172, { kind: round.match ? 'meet' : 'miss' }),
+      h('h2', { class: 'verdict', tabindex: '-1' }, title),
       h('p', { class: 'lede' }, outcome),
-      h('p', { class: 'asked' }, questionText(round.question, round.subject, view)),
-      bothAnswers(view),
-      h('div', { class: 'dock' },
-        h('p', { class: 'small' }, `You or ${name} can move on for both.`),
-        button(last ? 'See the result' : 'Next round', () => session.next()))],
+      h('h3', {}, questionText(round, view)),
+      bothLetters(view),
+      button(last ? 'See the result' : 'Next round', () => session.next(), 'primary wide'),
+      !solo && h('p', { class: 'soft small' }, `You or ${name} can move on for both.`))],
   };
 }
 
 function headline(percent) {
-  if (percent >= 90) return 'You could answer for each other';
+  if (percent >= 90) return 'You two share a brain';
   if (percent >= 65) return 'You know each other well';
-  if (percent >= 35) return 'You know a lot, with a few surprises';
-  return 'You have plenty left to find out';
+  if (percent >= 35) return 'Not bad, with a few surprises';
+  return 'Jiddra inte, you need more date nights';
 }
 
 function recapRow(item, view) {
   const mine = item.subject === 'me';
-  const name = upper(peerName(view));
-  const options = item.question?.options || item.options;
+  const name = peerName(view);
   return h('li', {},
-    h('span', { class: item.match ? 'mark hit' : 'mark' }, h('i', { 'aria-hidden': 'true' }),
-      h('span', { class: 'sr' }, item.match ? 'Match' : 'Miss')),
-    h('div', {},
-      h('h4', {}, questionText(item.question, item.subject, view)),
-      h('p', {}, `${mine ? 'You' : name} answered: ${answerText(item.truth, options)}`),
-      h('p', {}, `${mine ? name : 'You'} guessed: ${answerText(item.guess, options)}`),
-      h('p', { class: 'soft' }, item.match ? points(item.points) : 'No points')));
+    h('h4', {}, questionText(item, view)),
+    h('p', {}, `${mine ? 'You' : name} answered: ${answerText(item.truth, item, view, mine)}`),
+    h('p', {}, `${mine ? name : 'You'} guessed: ${answerText(item.guess, item, view, !mine)}`),
+    h('span', { class: item.match ? 'tag hit' : 'tag' }, item.match ? `Match, ${points(item.points)}` : 'Miss'));
 }
 
 function resultScreen(view) {
   const { result, me } = view;
   const host = me.role === 'host';
   if (host && picking) {
+    if (gameKind) return { nodes: packPicker() };
     return {
-      nodes: packPicker('Pick a pack for the rematch', h('p', { class: 'lede' }, 'Both scores start again from zero.'), 'Start rematch',
+      nodes: kindPicker('What are you playing now?', h('p', { class: 'lede' }, 'Same two people, new questions.'),
         () => { picking = false; render(session.view()); }),
     };
   }
+  if (result.mode === 'talk') return talkResult(view);
   const name = peerName(view);
   return {
     nodes: [
-      h('div', { class: 'stack' },
+      card(
+        rings(172 - result.percent * 1.3, { kind: 'meet' }), // the more they matched, the closer they get
         h('p', { class: 'percent' }, `${result.percent}%`),
         h('h2', { tabindex: '-1' }, headline(result.percent)),
-        result.packName && h('p', { class: 'soft' }, `Question pack: ${result.packName}`)),
-      h('ul', { class: 'tally' },
-        h('li', { class: colour(me.role) }, h('span', {}, `You about ${name}`), h('b', {}, `${result.me} of ${result.max}`)),
-        h('li', { class: colour(other(me.role)) }, h('span', {}, `${upper(name)} about you`), h('b', {}, `${result.peer} of ${result.max}`))),
-      h('div', { class: 'dock still' }, host
-        ? button('Play a rematch', () => { picking = true; render(session.view()); })
-        : h('p', {}, `${upper(name)} can start a rematch.`)),
-      h('h3', {}, 'Round by round'),
-      h('ol', { class: 'recap' }, ...result.rounds.map((item) => recapRow(item, view))),
+        h('ul', { class: 'tally' },
+          h('li', { class: me.role }, h('span', {}, `You about ${name}`), h('b', {}, `${result.me} of ${result.max}`)),
+          h('li', { class: other(me.role) }, h('span', {}, `${name} about you`), h('b', {}, `${result.peer} of ${result.max}`))),
+        result.packName && h('p', { class: 'soft' }, `Question pack: ${result.packName}`),
+        host
+          ? button('Play again', () => { picking = true; gameKind = null; render(session.view()); }, 'primary wide')
+          : h('p', {}, `${name} can start a new game.`)),
+      card(h('h3', {}, 'Round by round'),
+        h('ol', { class: 'recap' }, ...result.rounds.map((item) => recapRow(item, view)))),
     ],
   };
 }
 
 function fullScreen() {
   return {
-    nodes: [h('div', { class: 'stack' },
+    nodes: [card(
       h('h2', { tabindex: '-1' }, 'This game already has two players'),
       h('p', { class: 'lede' }, 'Ask for a new link, or start a game of your own.'),
-      button('Go to start', leaveRoom))],
+      button('Go to start', leaveRoom, 'primary wide'))],
   };
 }
 
-const playScreens = { answer: answerScreen, locked: lockedScreen, judge: judgeScreen, reveal: revealScreen };
+/* ---------- talk: both answer, then open up one at a time ---------- */
+
+/** Skipping is always fine until both answers are open. It skips for both, so it asks once more. */
+function skipButton(label = 'Skip this one') {
+  let armed = false;
+  const skip = h('button', { type: 'button', class: 'quiet skip' }, label);
+  skip.addEventListener('click', () => act(() => {
+    if (armed) { session.skip(); return; }
+    armed = true;
+    skip.textContent = 'Tap again to skip it for both';
+    setTimeout(() => { armed = false; skip.textContent = label; }, 3500);
+  }));
+  return skip;
+}
+
+function talkHead(view, label, role) {
+  const { round } = view;
+  return [
+    h('div', { class: 'meta' },
+      h('span', { class: 'dots', 'aria-hidden': 'true' }, ...EMPTY.map((_, i) => h('i', { class: i < round.index ? 'done' : i === round.index ? 'now' : '' }))),
+      h('span', {}, `Round ${round.index + 1} of ${round.total}`)),
+    h('p', { class: `turn ${role}` }, label),
+  ];
+}
+
+function talkAnswer(view) {
+  const name = peerName(view);
+  const error = errorLine();
+  const lock = h('button', { type: 'submit', class: 'primary wide' }, 'Lock it in');
+  const input = h('textarea', { class: 'long', rows: 5, maxlength: MAX_TALK, enterkeyhint: 'done', 'aria-describedby': 'question' });
+  enterMovesTo(input, lock);
+  const hint = h('small');
+  const room = h('small', { hidden: true });
+  const skip = skipButton();
+  const form = h('form', {
+    novalidate: true,
+    oninput: () => {
+      error.textContent = '';
+      const left = MAX_TALK - input.value.length;
+      room.hidden = left > 80;
+      setText(room, `${left} characters left`);
+    },
+    onsubmit: (event) => {
+      event.preventDefault();
+      const value = clean(input.value, MAX_TALK);
+      if (!value) {
+        error.textContent = 'Write something first, or skip it.';
+        return;
+      }
+      act(() => session.lock(value));
+    },
+  }, h('label', { class: 'field' }, h('span', {}, 'Your answer'), input, room, hint), error, lock, skip);
+  const patch = (v) => {
+    lock.disabled = v.round.canLock === false;
+    skip.hidden = v.round.canSkip === false;
+    setText(hint, v.round.peerLocked && !solo
+      ? `${name} is done. Take your time.`
+      : `Sealed until you open it. ${name} answers the same question.`);
+  };
+  patch(view);
+  return { nodes: [card(...talkHead(view, 'Both of you answer', view.me.role), questionHeading(view), form)], patch };
+}
+
+function envelope(view, role, owner, text, open) {
+  const id = `${view.round.index}|${role}`;
+  const fresh = open && !opened.has(id);
+  if (open) opened.add(id);
+  return h('div', { class: `envelope ${role} ${open ? 'open' : 'shut'}${fresh ? ' unseal' : ''}` },
+    h('dt', {}, owner), h('dd', { class: text.length > 110 ? 'long' : '' }, open ? text : h('span', { class: 'sr' }, 'Sealed')),
+    (!open || fresh) && h('span', { class: 'sealed', 'aria-hidden': 'true' },
+      h('span', { class: 'pocket' }), h('span', { class: 'lid' }), h('span', { class: 'wax' }, heartIcon())));
+}
+
+function talkLocked(view) {
+  const line = h('span');
+  const skip = skipButton();
+  const patch = (v) => {
+    setText(line, v.peer?.online ? `${peerName(v)} is still writing` : `${peerName(v)} is away for a moment. Your answer is saved.`);
+    skip.hidden = v.round.canSkip === false;
+  };
+  patch(view);
+  return {
+    nodes: [card(...talkHead(view, 'Yours is sealed', view.me.role), questionHeading(view),
+      h('dl', { class: 'envelopes' }, envelope(view, view.me.role, 'You', '', false)),
+      pencilLine(line), skip)],
+    patch,
+  };
+}
+
+function talkOpen(view) {
+  const { round, me } = view;
+  const name = peerName(view);
+  const theirs = other(me.role);
+  const both = round.myOpen && round.peerOpen;
+  let label = 'Both sealed';
+  let note = 'Who goes first? You decide.';
+  if (both) {
+    label = 'Both open';
+    note = 'Talk it out. Move on when you both feel done.';
+  } else if (round.peerOpen) {
+    label = `${name} opened up`;
+    note = "Talk about it. Open yours when you're ready.";
+  } else if (round.myOpen) {
+    label = 'You opened up';
+    note = `Talk about it. ${name} opens when you're ready.`;
+  }
+  // The host always sits on the left, so both screens look the same.
+  const cards = {
+    [me.role]: envelope(view, me.role, 'You', answerText(round.myValue, round, view, true), round.myOpen),
+    [theirs]: envelope(view, theirs, name, answerText(round.peerValue, round, view, false), round.peerOpen),
+  };
+  return {
+    nodes: [card(...talkHead(view, label, round.peerOpen && !both ? theirs : me.role), questionHeading(view),
+      h('dl', { class: `envelopes${round.myOpen || round.peerOpen ? '' : ' pair'}` }, cards.host, cards.guest),
+      h('p', { class: 'note' }, note),
+      round.canOpen && button('Open mine', () => session.open(), 'primary wide'),
+      // Alone at one screen you hold both cards.
+      solo && !round.myOpen && !round.peerOpen && button(`Open ${name}'s`, () => solo[theirs].open(), 'secondary wide'),
+      round.canNext && button(round.index + 1 >= round.total ? 'See what you said' : 'Next question', () => session.next(), 'primary wide'),
+      round.canSkip && skipButton(round.myOpen ? 'Skip this one' : 'Keep mine closed'))],
+  };
+}
+
+function talkResult(view) {
+  const { result, me } = view;
+  const name = peerName(view);
+  const spilled = result.rounds.filter((r) => !r.skipped).length;
+  return {
+    nodes: [
+      card(
+        rings(172 - spilled * 13, { kind: 'meet' }),
+        h('h2', { class: 'verdict', tabindex: '-1' }, spilled ? 'Well, that got honest' : 'Lips sealed, then'),
+        h('p', { class: 'lede' }, spilled
+          ? `You opened up about ${spilled === 8 ? 'all 8 questions' : spilled === 1 ? '1 question' : `${spilled} questions`}. Everything you said is below.`
+          : 'You skipped every question. Some nights are like that.'),
+        result.packName && h('p', { class: 'soft' }, `Question pack: ${result.packName}`),
+        me.role === 'host'
+          ? button('Play again', () => { picking = true; gameKind = null; render(session.view()); }, 'primary wide')
+          : h('p', {}, `${name} can start a new game.`)),
+      card(h('h3', {}, 'What you said'),
+        h('ol', { class: 'recap' }, ...result.rounds.map((item) => h('li', {},
+          h('h4', {}, questionText({ ...item, kind: 'talk' }, view)),
+          // An answer opened before the skip is still here.
+          h('dl', { class: 'quotes' },
+            item.mine && h('div', { class: me.role }, h('dt', {}, 'You'), h('dd', {}, item.mine)),
+            item.theirs && h('div', { class: other(me.role) }, h('dt', {}, name), h('dd', {}, item.theirs))),
+          item.skipped && h('span', { class: 'tag' }, 'Skipped'))))),
+    ],
+  };
+}
+
+const talkScreens = { answer: talkAnswer, locked: talkLocked, open: talkOpen };
+const playScreens = { wait: waitScreen, answer: answerScreen, locked: lockedScreen, judge: judgeScreen, reveal: revealScreen };
 const phaseScreens = { name: nameScreen, waiting: waitingScreen, lobby: lobbyScreen, result: resultScreen, full: fullScreen };
 
 /* ---------- rendering ---------- */
@@ -586,15 +893,16 @@ const phaseScreens = { name: nameScreen, waiting: waitingScreen, lobby: lobbyScr
 function screenKey(view) {
   if (view.phase === 'play') {
     const { round } = view;
-    return ['play', round.index, round.stage, round.kind, round.subject, Boolean(round.question), round.match].join('|');
+    return ['play', view.me.role, round.index, round.stage, round.kind, Boolean(round.question), round.match, round.myOpen, round.peerOpen].join('|');
   }
-  return [view.phase, view.phase === 'result' && picking].join('|');
+  return [view.phase, picking, gameKind].join('|');
 }
 
-function show(key, screen) {
+function show(key, screen, layout) {
   const first = current.key === null;
   current = { key, patch: screen.patch || null };
-  shownAt = first ? -Infinity : performance.now();
+  readyAt = first ? 0 : performance.now() + 350;
+  document.body.dataset.screen = layout;
   screenEl.replaceChildren(...screen.nodes.filter(Boolean));
   if (first) return;
   window.scrollTo(0, 0);
@@ -604,36 +912,55 @@ function show(key, screen) {
 function render(view) {
   if (!session) return;
   if (view.phase !== 'result') picking = false;
-  updateStage(view);
+  if (view.phase === 'play') {
+    gameKind = null;
+    if (view.round.index === 0 && ['answer', 'wait'].includes(view.round.stage)) opened.clear();
+  }
   updateNotice(view);
   const key = screenKey(view);
   if (key !== current.key) {
-    const build = view.phase === 'play' ? playScreens[view.round.stage] : phaseScreens[view.phase];
-    if (build) show(key, build(view));
+    const build = view.phase === 'play' ? (view.round.kind === 'talk' ? talkScreens : playScreens)[view.round.stage] : phaseScreens[view.phase];
+    const wide = (view.phase === 'lobby' && view.me.role === 'host') || picking;
+    const layout = wide ? 'lobby' : ['play', 'result'].includes(view.phase) ? view.phase : 'room';
+    if (build) show(key, build(view), layout);
   } else if (current.patch) {
     current.patch(view);
   }
+  updatePlayers(view);
   announce(view);
+}
+
+function talkNews(view) {
+  const { round } = view;
+  const name = peerName(view);
+  if (round.stage === 'answer') return 'New question. Both of you answer.';
+  if (round.stage === 'locked') return `Your answer is sealed. ${name} is still writing.`;
+  if (round.myOpen && round.peerOpen) return 'Both answers are open.';
+  if (round.peerOpen) return `${name} opened: ${round.peerValue}`;
+  if (round.myOpen) return `Yours is open. ${name} opens next.`;
+  return 'Both answers are sealed. Decide who opens first.';
 }
 
 function announce(view) {
   const { round, phase } = view;
-  const now = {
-    where: `${phase}|${round?.index}`,
-    peerLocked: phase === 'play' && round.peerLocked,
-    stage: phase === 'play' ? round.stage : '',
-  };
+  const now = { where: `${phase}|${round?.index}`, stage: `${round?.stage ?? ''}${round?.myOpen ? 'm' : ''}${round?.peerOpen ? 'p' : ''}` };
   const same = now.where === spoken.where;
-  if (phase === 'play' && now.stage === 'reveal' && !(same && spoken.stage === 'reveal')) {
-    say(round.match ? `Spot on. ${points(round.points)}.` : 'Not this time. No points.');
-  } else if (same && now.peerLocked && !spoken.peerLocked && now.stage === 'answer') {
-    say(`${upper(peerName(view))} has locked in.`);
-  } else if (same && now.stage === 'locked' && spoken.stage === 'answer') {
-    say('You have locked in.');
+  const name = peerName(view);
+  if (phase === 'play' && round.kind === 'talk') {
+    if (!(same && now.stage === spoken.stage)) say(talkNews(view));
+  } else if (phase === 'play' && !(same && now.stage === spoken.stage)) {
+    const mine = round.subject === 'me';
+    say({
+      wait: `It is ${name}'s turn to answer.`,
+      answer: mine ? 'Your turn to answer.' : `${name} has locked an answer. Your turn to guess.`,
+      locked: `Your answer is locked. ${name} is guessing.`,
+      judge: mine ? `${name} has guessed. You decide if it counts.` : 'Your guess is locked. Both answers are open.',
+      reveal: round.match ? `Match. ${points(round.points)}.` : 'Miss. No points.',
+    }[round.stage]);
   } else if (phase === 'lobby' && spoken.where && !same) {
-    say(`${upper(peerName(view))} is here.`);
+    say(`${name} is here.`);
   } else if (phase === 'result' && !same) {
-    say(`Result: ${view.result.percent} percent.`);
+    say(view.result.mode === 'talk' ? 'That was the last question.' : `Result: ${view.result.percent} percent.`);
   }
   spoken = now;
 }
@@ -643,9 +970,9 @@ function updateNotice(view) {
   if (view.status === 'online') wasOnline = true;
   if (view.status !== 'online') text = wasOnline ? 'Reconnecting. Your game is saved.' : 'Connecting';
   else if (view.peer && !view.peer.online && ['lobby', 'play', 'result'].includes(view.phase)) {
-    text = `${upper(peerName(view))} is away. The game waits for them.`;
+    text = `${peerName(view)} is away for a moment. The game waits.`;
   }
-  if (view.phase === 'full') text = '';
+  if (solo || view.phase === 'full') text = '';
   if (text === noticeEl.dataset.next) return;
   noticeEl.dataset.next = text;
   clearTimeout(noticeTimer);
@@ -654,42 +981,82 @@ function updateNotice(view) {
   else setText(noticeEl, '');
 }
 
+/* ---------- solo ---------- */
+
+// Both players change on every move, so wait until they agree before drawing.
+let soloQueued = false;
+function soloChanged() {
+  if (soloQueued) return;
+  soloQueued = true;
+  setTimeout(() => { soloQueued = false; renderSolo(); });
+}
+
+function renderSolo() {
+  if (!solo) return;
+  const next = solo.active();
+  if (next.view().phase === 'waiting') return;
+  const swapped = session && session !== next;
+  session = next;
+  const view = session.view();
+  setText(bannerEl, `Test mode: now playing as ${view.me.name}`);
+  render(view);
+  if (!swapped || view.phase !== 'play' || calm.matches) return;
+  if (view.round.myOpen || view.round.peerOpen) return; // the opened letter is the moment, do not cover it
+  const target = screenEl.querySelector('.card');
+  if (!target) return;
+  target.querySelector('.handover')?.remove();
+  const cover = h('p', { class: `handover ${view.me.role}`, 'aria-hidden': 'true' }, h('span', { class: 'mark' }, initial(view.me.name)), `Now you are ${view.me.name}`);
+  target.append(cover);
+  target.querySelector('.fresh')?.classList.add('late'); // open the letters once the cover has lifted
+  readyAt = performance.now() + HANDOVER;
+  setTimeout(() => cover.remove(), HANDOVER + 300);
+}
+
+function openSolo(name) {
+  closeRoom();
+  leaveButton.hidden = false;
+  bannerEl.hidden = false;
+  solo = createSolo({ names: [name || 'Alex', /^sam$/i.test(name) ? 'Alex' : 'Sam'], onChange: soloChanged });
+  soloChanged();
+}
+
 /* ---------- rooms ---------- */
 
 function closeRoom() {
   unsubscribe?.();
-  session?.destroy();
+  if (solo) solo.destroy();
+  else session?.destroy();
   unsubscribe = null;
+  solo = null;
   session = null;
   roomKey = null;
   picking = false;
   spoken = {};
+  opened = new Set();
+  gameKind = null;
   wasOnline = false;
   clearTimeout(noticeTimer);
   noticeEl.dataset.next = '';
   noticeEl.textContent = '';
+  bannerEl.hidden = true;
   if (leaveDialog.open) leaveDialog.close();
 }
 
 function openStart() {
   closeRoom();
-  document.body.dataset.role = 'host';
   leaveButton.hidden = true;
-  $('wordmark').hidden = true;
-  paintLogo();
-  show('start', startScreen());
+  $('plates').hidden = true;
+  stageEl.hidden = false;
+  show('start', startScreen(), 'start');
 }
 
 function openRoom(key, role, name) {
   closeRoom();
   let saved = null;
   try { saved = loadSaved(key); } catch { /* storage is blocked, play without resume */ }
-  const myRole = saved?.role || role || 'guest';
   roomKey = key;
-  document.body.dataset.role = myRole;
   leaveButton.hidden = false;
-  $('wordmark').hidden = false;
-  session = createSession({ key, role: myRole, connect });
+  session = createSession({ key, role: saved?.role || role || 'guest', connect });
   if (name && !saved?.name) session.setName(name);
   unsubscribe = session.subscribe(render);
   render(session.view());
@@ -697,7 +1064,7 @@ function openRoom(key, role, name) {
 
 function leaveRoom() {
   // The room stays in history, so Back returns to it.
-  history.pushState(null, '', location.pathname);
+  if (roomKey) history.pushState(null, '', location.pathname);
   openStart();
 }
 
@@ -710,8 +1077,14 @@ function route() {
   }
 }
 
-leaveButton.addEventListener('click', () => leaveDialog.showModal());
+leaveButton.addEventListener('click', () => {
+  setText($('leave-text'), solo
+    ? 'The test game is not saved.'
+    : 'Your place is kept on this device. Open the invite link again to come back.');
+  leaveDialog.showModal();
+});
 $('leave-stay').addEventListener('click', () => leaveDialog.close());
 $('leave-go').addEventListener('click', leaveRoom);
 window.addEventListener('hashchange', route);
+stageEl.append(rings(96, { kind: 'meet', words: ['me', 'you'] }));
 route();
