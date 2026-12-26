@@ -11,7 +11,7 @@ A question game for two, each on their own phone or computer. No accounts, no se
 Then open http://127.0.0.1:8791. Invite links made this way only work on this computer.
 
 ## Change the questions
-In `questions.js`, `q` is what the guesser sees ({name} is the other player) and `you` is what the person it is about sees ({other} is the guesser). Leave out `options` for a written answer. In `talks.js` both players see the same `q`, and {other} is the other player. New topics need an icon with the same id in `icons.svg`.
+In `questions.js`, `q` is what the guesser sees ({name} is the other player) and `you` is what the person it is about sees ({other} is the guesser). All answers are written; adding `options` would make a question multiple choice. In `talks.js` both players see the same `q`, and {other} is the other player. New topics need an icon with the same id in `icons.svg`.
 
 ## Test
     npm test                # rules and sync

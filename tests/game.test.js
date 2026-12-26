@@ -490,8 +490,7 @@ test('every real pack, and the mixed one, starts a complete game', t => {
     assert.equal(solo.guest.view().phase, 'play', id);
     const qs = JSON.parse(storage.getItem('jiddrainte:used'));
     assert.equal(qs.length, 6);
-    const allChoice = REAL.find(p => p.id === id)?.questions.every(q => q.options); // "who of us" has no text questions
-    assert.equal(qs.filter(q => isChoice(REAL, q)).length, allChoice ? 6 : 2, id);
+    assert.equal(qs.filter(q => isChoice(REAL, q)).length, 0, id); // every real answer is written
     if (id === REAL_MIXED.id) assert.ok(!REAL.some(p => p.adult && p.questions.some(q => qs.includes(q.id))));
   }
 });
