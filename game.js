@@ -3,7 +3,7 @@ import { connect as netConnect } from './net.js';
 import { MIXED, PACKS } from './questions.js';
 import { TALK_MIX, TALKS } from './talks.js';
 
-const TOTAL = 8, PACK_ROUNDS = 6, TEXT_ROUNDS = 4, MAX_SCORE = 5;
+const TOTAL = 8, PACK_ROUNDS = 6, TEXT_ROUNDS = 5, MAX_SCORE = 5;
 const HEARTBEAT = 4000, ONLINE_FOR = 12000, REPLY_GAP = 1000;
 const NAME_MAX = 24, TEXT_MAX = 600, QUESTION_MAX = 160, USED_MAX = 1000;
 const SKIP_GUARD = 600; // a second tap on Skip must not hit the next question too
@@ -94,7 +94,7 @@ const rank = (questions, used, random) =>
 const pickTalks = (questions, used, random) =>
   shuffle(rank(questions, used, random).slice(0, TOTAL), random).map(q => q.id);
 
-/** 4 text + 2 choice (more of one kind if the pack is short of the other), each kind split between the players. */
+/** 5 text + 1 choice (more of one kind if the pack is short of the other), split between the players. */
 function pickQuestions(questions, used, random) {
   const ranked = rank(questions, used, random);
   const choices = ranked.filter(q => q.options), texts = ranked.filter(q => !q.options);
@@ -102,8 +102,8 @@ function pickQuestions(questions, used, random) {
   const picked = [...texts.slice(0, textCount), ...choices.slice(0, PACK_ROUNDS - textCount)];
   // Slots alternate between the players, so consecutive picks get different subjects.
   const mine = shuffle([0, 2, 4], random), theirs = shuffle([1, 3, 5], random);
-  const qs = [];
-  picked.forEach((q, i) => { qs[(i % 2 ? theirs : mine)[i >> 1]] = q.id; });
+  const qs = [], flip = random() < 0.5 ? 1 : 0; // so the choice is not always about the same player
+  picked.forEach((q, i) => { qs[(i % 2 === flip ? mine : theirs)[i >> 1]] = q.id; });
   return qs;
 }
 

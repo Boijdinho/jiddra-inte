@@ -41,8 +41,8 @@ test('a full game and a rematch over a lossy, repeating, reordering network', as
     assert.deepEqual(g.result.rounds[6], { ...h.result.rounds[6], subject: 'peer' });
     assert.match(g.result.rounds[0].question.q, /^What is \{name\}'s a\d+\?$/);
     assert.match(g.result.rounds[0].question.you, /to \{other\}\?$/);
-    const choice = h.result.rounds.find((x, r) => x.kind === 'choice' && miss.has(r) === false);
-    assert.deepEqual([choice.truth, choice.guess], [1, 1]);
+    const at = h.result.rounds.findIndex(x => x.kind === 'choice'), choice = h.result.rounds[at];
+    assert.deepEqual([choice.truth, choice.guess === 1, choice.match], [1, !miss.has(at), !miss.has(at)]);
     assert.equal(choice.question.options[1], 'x');
 
     p.guest.start('b'); // only the host may
@@ -344,22 +344,25 @@ async function picks(count, packId, extra = []) {
   return out;
 }
 const isChoice = (packs, id) => !!packs.flatMap(p => p.questions).find(q => q.id === id).options;
-/** Each player answers 2 text and 1 choice. */
+/** 5 text and 1 choice, whoever the choice is about. */
 function assertBalanced(packs, qs) {
   assert.equal(new Set(qs).size, 6);
-  for (const parity of [0, 1])
-    assert.deepEqual(qs.filter((_, r) => r % 2 === parity).map(id => isChoice(packs, id)).sort(), [false, false, true]);
+  assert.equal(qs.filter(id => isChoice(packs, id)).length, 1);
 }
 
-test('picks 4 text + 2 choice, balanced per subject, unseen first', async () => {
+test('picks 5 text + 1 choice, balanced per subject, unseen first', async () => {
   const picked = await picks(6, 'a');
   picked.forEach(qs => assertBalanced(PACKS, qs));
-  for (const i of [0, 3]) assert.equal(new Set(picked.slice(i, i + 3).flat()).size, 18, 'three games cover the whole pack');
+  assert.equal(new Set(picked.slice(0, 2).flat()).size, 12, 'nothing repeats while there are unseen questions');
+  assert.equal(new Set(picked.slice(0, 3).flat()).size, 15, 'three games cover all 12 text questions and 3 choices');
+  assert.equal(new Set(picked.flat()).size, 18, 'six games cover the whole pack');
+  const about = (await picks(20, 'a')).map(qs => qs.findIndex(id => isChoice(PACKS, id)) % 2);
+  assert.equal(new Set(about).size, 2, 'the choice is not always about the same player');
 
   const pack = (id, choices, texts) => ({ id, name: id, blurb: '', questions: [
     ...Array.from({ length: choices }, (_, i) => ({ id: `${id}-c${i}`, q: 'q', you: 'y', options: ['a', 'b'] })),
     ...Array.from({ length: texts }, (_, i) => ({ id: `${id}-t${i}`, q: 'q', you: 'y' }))] });
-  for (const [c, t, expected] of [[12, 0, 0], [12, 1, 1], [1, 9, 5], [0, 8, 6], [2, 4, 4]]) {
+  for (const [c, t, expected] of [[12, 0, 0], [12, 1, 1], [1, 9, 5], [0, 8, 6], [2, 4, 4], [4, 10, 5]]) {
     const [qs] = await picks(1, 'odd', [pack('odd', c, t)]);
     assert.equal(new Set(qs).size, 6);
     const slots = qs.flatMap((id, r) => (id.includes('-t') ? [r % 2] : []));
@@ -372,7 +375,8 @@ test('picks 4 text + 2 choice, balanced per subject, unseen first', async () => 
 test('the mixed pack draws from every pack except adult ones, and a guest refuses a cheating one', async () => {
   const games = await picks(6, 'blandat'), all = games.flat();
   games.forEach(qs => assertBalanced(PACKS, qs));
-  assert.equal(new Set(all).size, 36, 'all 36 non-adult questions are used before any repeats');
+  assert.equal(new Set(games.slice(0, 4).flat()).size, 24, 'nothing repeats while there are unseen questions');
+  assert.equal(new Set(all).size, 30, 'all 24 text questions and 6 choices');
   assert.ok(all.every(id => !id.startsWith('hot')));
 
   const w = world(), g = w.open('guest');
@@ -490,7 +494,8 @@ test('every real pack, and the mixed one, starts a complete game', t => {
     assert.equal(solo.guest.view().phase, 'play', id);
     const qs = JSON.parse(storage.getItem('jiddrainte:used'));
     assert.equal(qs.length, 6);
-    assert.equal(qs.filter(q => isChoice(REAL, q)).length, 0, id); // every real answer is written
+    const written = REAL.find(p => p.id === id)?.questions.every(q => !q.options); // "Which one of us?" has no choices
+    assert.equal(qs.filter(q => isChoice(REAL, q)).length, written ? 0 : 1, id);
     if (id === REAL_MIXED.id) assert.ok(!REAL.some(p => p.adult && p.questions.some(q => qs.includes(q.id))));
   }
 });

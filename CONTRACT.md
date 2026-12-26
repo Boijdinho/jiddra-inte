@@ -5,7 +5,6 @@ Two-player game "how well do you know me" for a couple or close friends, each on
 ## Rules
 - 8 rounds: 6 from the pack, then 2 "write your own". Subject alternates, host first (even rounds host, odd rounds guest).
 - ONE PERSON WRITES AT A TIME. First the SUBJECT answers about themself and locks. Only then can the GUESSER lock a guess. Then both answers open together.
-- The shipped packs only use text questions; choice is still supported by the engine.
 - text: free text, the SUBJECT judges the guess. choice: 2-4 options, automatic match.
 - own (rounds 6, 7): the subject writes a question about themself and the true answer; the guesser then guesses; the subject judges.
 - Rounds 2 and 3 are worth 2 points, others 1. Points go to the guesser. Max per player 5, total 10.
@@ -18,7 +17,7 @@ Two-player game "how well do you know me" for a couple or close friends, each on
 - In options, {name} and {other} are those same two people; the UI shows "Me" for whichever is the viewer and the name for the other.
 - Genitive is written "{name}'s" / "{other}'s"; the UI just replaces the token.
 - The special pack id "blandat" is NOT in PACKS: exported as MIXED = { id:'blandat', name, blurb, icon:'blandat' }. It draws from all packs without `adult`.
-- Per pack game: 4 text + 2 choice, each player being subject of 2 text + 1 choice; unseen first; fall back gracefully.
+- Per pack game: 5 text + 1 choice, each player being subject of 3; the choice is about either player; unseen first; fall back gracefully.
 
 ## Sync (net.js, game.js)
 As before: each player broadcasts one document; state is derived from (mine, peer's). A subject's value for round r still enters the broadcast only once BOTH have locked r. Protocol version v:2, topic prefix "jiddrainte/", storage prefix "jiddrainte:", so old rooms never mix with new ones. A guesser's lock that arrives without the subject's lock is ignored.
