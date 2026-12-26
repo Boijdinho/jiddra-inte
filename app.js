@@ -392,7 +392,8 @@ const KINDS = {
     mix: TALK_MIX,
     packs: TALKS,
     moods: [
-      { name: 'About us', strip: 'tomato', ids: ['firstmet', 'momentknew', 'youreyes', 'ushonestly'] },
+      { name: 'Our moments', strip: 'tomato', ids: ['remember', 'places', 'people', 'embarrassing'] },
+      { name: 'About us', strip: 'blush', ids: ['firstmet', 'momentknew', 'youreyes', 'ushonestly'] },
       { name: 'Easy to start', strip: 'green', ids: ['simplehard', 'weird', 'hottakes'] },
       { name: 'Say it out loud', strip: 'blush', ids: ['awkward', 'wowshit'] },
       { name: 'After dark, 18+', strip: 'plum', ids: [], adult: true },
