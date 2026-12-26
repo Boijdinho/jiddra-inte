@@ -82,6 +82,13 @@ export function loadSaved(key, storage = browserStorage()) {
   return doc ? { role: doc.role, name: doc.name } : null;
 }
 
+/** Tells two copies of the question files apart: a cached page may still have older questions than the peer. */
+function fingerprint(...lists) {
+  let hash = 0x811c9dc5;
+  for (const c of JSON.stringify(lists)) hash = Math.imul(hash ^ c.codePointAt(0), 0x01000193);
+  return (hash >>> 0).toString(16);
+}
+
 // ---------- picking questions ----------
 
 const shuffle = (list, random) =>
@@ -119,6 +126,8 @@ export function createSession({
   let heardAt = -Infinity, sentAt = -Infinity, repliedAt = -Infinity, movedAt = -Infinity, peerTab = null, lastView = '';
   const listeners = new Set();
   const tab = crypto.randomUUID(); // tells the peer that this page was reloaded
+  const build = fingerprint(packs, talks);
+  let peerBuild; // undefined until the peer has been heard
 
   function load() {
     const saved = readSaved(storage, key);
@@ -127,11 +136,25 @@ export function createSession({
   }
   const save = () => write(storage, 'jiddrainte:' + key, { doc, secret, peer });
 
+  /**
+   * The same link open in two tabs is one player. An old page that wakes up must first take over what the
+   * newer one did, or the peer would ignore its answers as outdated. Returns whether it changed.
+   */
+  function catchUp() {
+    const saved = readSaved(storage, key);
+    if (saved?.doc.id !== doc.id || saved.doc.n <= doc.n) return false;
+    ({ doc, secret } = saved);
+    if (saved.peer && !(peer?.id === saved.peer.id && peer.n > saved.peer.n)) peer = saved.peer;
+    return true;
+  }
+
   // ---------- derived state ----------
 
   const isHost = () => doc.role === 'host';
   const isFull = () => !isHost() && !!peer?.partner && peer.partner !== doc.id;
   const isOnline = () => now() - heardAt < ONLINE_FOR;
+  /** We have different questions, so a round could wait forever. */
+  const isOutdated = () => peerBuild !== undefined && peerBuild !== build;
   const iLead = r => leadRole(r) === doc.role;
   /** The peer's per-game fields, or empty ones while it is still in another game. */
   const theirs = () => (peer?.g === doc.g ? peer : freshFields(doc.g));
@@ -237,7 +260,7 @@ export function createSession({
     const mine = matched('peer'), others = matched('me'); // points go to the guesser
     const r = doc.next;
     return {
-      phase: at, mode: game?.mode ?? null, status,
+      phase: at, mode: game?.mode ?? null, status, outdated: isOutdated(),
       me: { name: doc.name, role: doc.role, score: mine },
       peer: peer?.name ? { name: peer.name, online: isOnline(), score: others } : null,
       round: at !== 'play' ? null
@@ -259,7 +282,7 @@ export function createSession({
   function send() {
     if (!net || destroyed) return;
     sentAt = now();
-    net.send({ ...doc, tab });
+    net.send({ ...doc, tab, build });
   }
 
   function reply() {
@@ -335,6 +358,7 @@ export function createSession({
     const incoming = cleanDoc(raw);
     if (destroyed || !incoming || incoming.role === doc.role) return; // includes the echo of my own
     if (isHost() ? !incoming.name || (doc.partner && doc.partner !== incoming.id) : peer && peer.id !== incoming.id) return;
+    catchUp();
     const known = peer?.id === incoming.id;
     if (known && incoming.n < peer.n) return;
 
@@ -342,6 +366,7 @@ export function createSession({
     const cameBack = !isOnline() || theirTab !== peerTab;
     heardAt = now();
     peerTab = theirTab;
+    peerBuild = isId(raw.build) ? raw.build : null;
 
     let changed = false;
     if (!known || incoming.n > peer.n) {
@@ -354,10 +379,15 @@ export function createSession({
     else { if (cameBack) reply(); emit(); }
   }
 
-  /** The current round's state if we are playing, else null. */
-  const playing = () => (phase() === 'play' ? roundState(currentGame(), doc.next) : null);
+  /** The current round's state if we are playing, else null. Also null if another tab moved on: the tap was for another question. */
+  function playing() {
+    const { g, next: at } = doc;
+    if (catchUp() && (doc.g !== g || doc.next !== at)) { emit(); return null; }
+    return phase() === 'play' ? roundState(currentGame(), doc.next) : null;
+  }
 
   function setName(name) {
+    catchUp();
     name = clean(name, NAME_MAX);
     if (!name || name === doc.name) return;
     doc.name = name;
@@ -366,7 +396,8 @@ export function createSession({
 
   function start(packId) {
     const pack = findPack(packId);
-    if (!isHost() || !['lobby', 'result'].includes(phase()) || !(pack?.questions.length >= packRounds(pack?.mode))) return;
+    catchUp();
+    if (!isHost() || isOutdated() || !['lobby', 'result'].includes(phase()) || !(pack?.questions.length >= packRounds(pack?.mode))) return;
     const qs = (pack.mode === 'talk' ? pickTalks : pickQuestions)(pack.questions, readUsed(storage), random);
     const no = Math.max(doc.g, doc.game?.no ?? 0) + 1;
     newGame(no, qs);
@@ -405,8 +436,8 @@ export function createSession({
 
   /** Talk: shows my answer to both. */
   function open() {
-    const r = doc.next;
-    if (!playing()?.canOpen) return;
+    const s = playing(), r = doc.next;
+    if (!s?.canOpen) return;
     doc.opened[r] = true;
     doc.vals[r] = secret[r];
     commit();
@@ -422,9 +453,8 @@ export function createSession({
 
   // ---------- wiring ----------
 
-  const onVisible = () => { if (document.visibilityState === 'visible') send(); };
-  // The same link open in two tabs is one player: follow what the other tab saved.
-  const onStorage = e => { if (e.key === 'jiddrainte:' + key && e.newValue && load()) emit(); };
+  const onVisible = () => { if (document.visibilityState === 'visible') { catchUp(); send(); emit(); } };
+  const onStorage = e => { if (e.key === 'jiddrainte:' + key && e.newValue && catchUp()) emit(); };
   const onStatus = s => {
     if (destroyed) return;
     status = s;
@@ -440,6 +470,7 @@ export function createSession({
   }
 
   const timer = setInterval(() => {
+    catchUp();
     if (now() - sentAt >= HEARTBEAT - 100) send();
     emit(); // the peer may have gone quiet
   }, 1000);

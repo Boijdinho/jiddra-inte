@@ -2,3 +2,4 @@
 import './net.test.js';
 import './game.test.js';
 import './talk.test.js';
+import './tabs.test.js';

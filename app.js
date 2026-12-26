@@ -19,6 +19,7 @@ const MAX_TEXT = 200;
 const MAX_TALK = 600;
 const MAX_QUESTION = 160;
 const HANDOVER = 1300;
+const OUTDATED = 'You two have different versions of the game. Update on both phones.';
 
 let session = null; // in solo mode: the player whose turn it is
 let solo = null;
@@ -919,6 +920,7 @@ function render(view) {
     gameKind = null;
     if (view.round.index === 0 && ['answer', 'wait'].includes(view.round.stage)) opened.clear();
   }
+  updateIfOutdated(view);
   updateNotice(view);
   const key = screenKey(view);
   if (key !== current.key) {
@@ -968,19 +970,39 @@ function announce(view) {
   spoken = now;
 }
 
+// A phone can keep older question files for a few minutes. Fetching them again replaces the kept copies.
+const FILES = ['./', 'app.js', 'game.js', 'net.js', 'questions.js', 'talks.js', 'style.css', 'icons.svg'];
+async function updateGame() {
+  await Promise.allSettled(FILES.map((file) => fetch(file, { cache: 'reload' })));
+  location.reload();
+}
+
+/** Before a game there is nothing to lose, so update without asking. Once per visit, in case it does not help. */
+function updateIfOutdated(view) {
+  if (!view.outdated || solo || ['play', 'result'].includes(view.phase)) return;
+  try {
+    if (sessionStorage.getItem('jiddrainte:updated')) return;
+    sessionStorage.setItem('jiddrainte:updated', '1');
+  } catch { return; }
+  updateGame();
+}
+
 function updateNotice(view) {
   let text = '';
   if (view.status === 'online') wasOnline = true;
   if (view.status !== 'online') text = wasOnline ? 'Reconnecting. Your game is saved.' : 'Connecting';
   else if (view.peer && !view.peer.online && ['lobby', 'play', 'result'].includes(view.phase)) {
     text = `${peerName(view)} is away for a moment. The game waits.`;
-  }
+  } else if (view.outdated) text = OUTDATED;
   if (solo || view.phase === 'full') text = '';
   if (text === noticeEl.dataset.next) return;
   noticeEl.dataset.next = text;
   clearTimeout(noticeTimer);
   // Short dropouts are not worth mentioning.
-  if (text) noticeTimer = setTimeout(() => setText(noticeEl, text), 1200);
+  if (text) noticeTimer = setTimeout(() => {
+    setText(noticeEl, text);
+    if (text === OUTDATED) noticeEl.append(' ', button('Update', updateGame, 'quiet'));
+  }, 1200);
   else setText(noticeEl, '');
 }
 
