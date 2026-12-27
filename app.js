@@ -1,5 +1,7 @@
 import { createRoomKey, connect } from './net.js';
-import { createSession, createSolo, loadSaved } from './game.js';
+import { bookText, importRooms, keepGame, readBook, removeGame, titleOf } from './book.js';
+import { createSession, createSolo, loadSaved, peekRoom } from './game.js';
+import { MATCHES, MATCH_MIX } from './matches.js';
 import { PACKS, MIXED } from './questions.js';
 import { TALKS, TALK_MIX } from './talks.js';
 
@@ -19,6 +21,7 @@ const MAX_TEXT = 200;
 const MAX_TALK = 600;
 const MAX_QUESTION = 160;
 const HANDOVER = 1300;
+const BOOK_FULL = 'This device is out of space, so new answers are not saved in the book.';
 const OUTDATED = 'You two have different versions of the game. Update on both phones.';
 
 let session = null; // in solo mode: the player whose turn it is
@@ -27,13 +30,15 @@ let unsubscribe = null;
 let roomKey = null;
 let current = { key: null, patch: null }; // the screen on display
 let picking = false; // host is choosing a pack for a rematch
-let gameKind = null; // what the host picked in the lobby: 'guess', 'talk' or not yet
+let reading = false; // the book is open on top of the result
+let gameKind = null; // what the host picked in the lobby: a key of KINDS, or not yet
 let readyAt = 0; // taps before this are ignored
 let busy = false;
 let noticeTimer = 0;
 let spoken = {}; // what the live region last described
 let opened = new Set(); // letters that have already played their opening
 let wasOnline = false;
+let bookFull = false;
 
 /* ---------- helpers ---------- */
 
@@ -138,7 +143,7 @@ function namesFor(view, subject, viewer = view.me.name) {
 function questionText({ kind, question, subject }, view) {
   if (!question) return '';
   if (kind === 'own') return question.q;
-  if (kind === 'talk') return fill(question.q, { name: view.me.name, other: peerName(view) });
+  if (kind === 'talk' || kind === 'match') return fill(question.q, { name: view.me.name, other: peerName(view) });
   return fill(subject === 'me' ? question.you : question.q, namesFor(view, subject));
 }
 
@@ -203,6 +208,7 @@ function paintPlayer(role, { who, mark, state = '', absent = false }) {
 function playState(view, mine) {
   const { round, peer } = view;
   if (round.kind === 'talk') return talkState(view, mine);
+  if (round.kind === 'match') return matchState(view, mine);
   const isSubject = (round.subject === 'me') === mine;
   const { stage } = round;
   if (stage === 'judge') return { state: isSubject ? 'Judging' : 'Locked in' };
@@ -221,6 +227,11 @@ function talkState(view, mine) {
   return { state: !mine && !solo && !peer?.online ? 'Away' : 'Writing' };
 }
 
+function matchState({ round, peer }, mine) {
+  if (mine ? round.stage === 'locked' : round.peerLocked) return { state: 'Locked in' };
+  return { state: !mine && !solo && !peer?.online ? 'Away' : 'Choosing' };
+}
+
 function updatePlayers(view) {
   const { phase, round, peer, me } = view;
   const mine = me.role;
@@ -231,7 +242,7 @@ function updatePlayers(view) {
   if (invited) return;
   const absent = phase === 'waiting';
   const name = absent ? peer?.name || 'Not here yet' : peerName(view);
-  const guessing = phase === 'play' && round.kind !== 'talk';
+  const guessing = phase === 'play' && view.mode === 'guess';
   paintPlayer(mine, {
     who: solo ? me.name : 'You',
     mark: guessing ? String(me.score) : initial(me.name || 'You'),
@@ -298,7 +309,8 @@ function startScreen() {
         h('div', { class: 'inline' },
           h('label', { class: 'field' }, h('span', {}, 'Got an invite link?'), link),
           h('button', { type: 'submit', class: 'secondary' }, 'Join')),
-        linkError))],
+        linkError),
+      readBook().length > 0 && h('button', { type: 'button', class: 'quiet', onclick: () => act(() => show('book', bookScreen(openStart), 'result')) }, 'Open our book'))],
   };
 }
 
@@ -402,6 +414,19 @@ const KINDS = {
       { name: 'After dark, 18+', strip: 'plum', ids: [], adult: true },
     ],
   },
+  match: {
+    name: 'Secret yes',
+    blurb: 'Yes, no or maybe, in secret. You only see what neither of you said no to.',
+    intro: '12 things you could do together. A no from either of you stays hidden.',
+    icon: 'mode-match',
+    strip: 'green',
+    mix: MATCH_MIX,
+    packs: MATCHES,
+    moods: [
+      { name: 'The two of you', strip: 'green', ids: [] },
+      { name: 'After dark, 18+', strip: 'plum', ids: [], adult: true },
+    ],
+  },
 };
 
 function kindPicker(title, intro, onBack) {
@@ -471,7 +496,7 @@ function lobbyScreen(view) {
   patch(view);
   return {
     nodes: [card(title,
-      h('p', { class: 'lede' }, 'You either guess each other\'s answers or open up about the same question. 8 rounds, no rush.'))],
+      h('p', { class: 'lede' }, 'Guess each other\'s answers, open up about the same question, or find out what you both want. No rush.'))],
     patch,
   };
 }
@@ -706,7 +731,9 @@ function resultScreen(view) {
         () => { picking = false; render(session.view()); }),
     };
   }
+  if (reading) return bookScreen(() => { reading = false; render(session.view()); });
   if (result.mode === 'talk') return talkResult(view);
+  if (result.mode === 'match') return matchResult(view);
   const name = peerName(view);
   return {
     nodes: [
@@ -720,7 +747,8 @@ function resultScreen(view) {
         result.packName && h('p', { class: 'soft' }, `Question pack: ${result.packName}`),
         host
           ? button('Play again', () => { picking = true; gameKind = null; render(session.view()); }, 'primary wide')
-          : h('p', {}, `${name} can start a new game.`)),
+          : h('p', {}, `${name} can start a new game.`),
+        bookButton()),
       card(h('h3', {}, 'Round by round'),
         h('ol', { class: 'recap' }, ...result.rounds.map((item) => recapRow(item, view)))),
     ],
@@ -874,7 +902,8 @@ function talkResult(view) {
         result.packName && h('p', { class: 'soft' }, `Question pack: ${result.packName}`),
         me.role === 'host'
           ? button('Play again', () => { picking = true; gameKind = null; render(session.view()); }, 'primary wide')
-          : h('p', {}, `${name} can start a new game.`)),
+          : h('p', {}, `${name} can start a new game.`),
+        bookButton()),
       card(h('h3', {}, 'What you said'),
         h('ol', { class: 'recap' }, ...result.rounds.map((item) => h('li', {},
           h('h4', {}, questionText({ ...item, kind: 'talk' }, view)),
@@ -887,6 +916,150 @@ function talkResult(view) {
   };
 }
 
+/* ---------- match: yes, maybe or no in secret, then only what you share ---------- */
+
+function matchHead(view, label) {
+  const { round } = view;
+  return [
+    h('div', { class: 'meta' },
+      h('span', { class: 'dots', 'aria-hidden': 'true' }, ...Array.from({ length: round.total }, (_, i) => h('i', { class: i < round.index ? 'done' : i === round.index ? 'now' : '' }))),
+      round.stage === 'answer' && h('span', {}, `${round.index + 1} of ${round.total}`)),
+    h('p', { class: `turn ${view.me.role}` }, label),
+  ];
+}
+
+const undoButton = (view) => view.round.canUndo
+  && h('button', { type: 'button', class: 'quiet skip', onclick: () => act(() => session.undo()) }, 'Change my last answer');
+
+function matchAnswer(view) {
+  return {
+    nodes: [card(...matchHead(view, 'Would you like to...'), questionHeading(view),
+      h('div', { class: 'picks', role: 'group', 'aria-labelledby': 'question' },
+        ...[['Yes', 2], ['Maybe', 1], ['No', 0]].map(([label, value]) => button(label, () => session.pick(value), `secondary pick-${value}`))),
+      h('p', { class: 'soft small' }, 'Two yeses is a match. A maybe shows up as something to talk about, unless one of you said no. A no is never shown.'),
+      undoButton(view))],
+  };
+}
+
+function matchReview(view) {
+  return {
+    nodes: [card(...matchHead(view, 'All answered'),
+      h('h2', { tabindex: '-1' }, 'Ready to find out?'),
+      h('p', { class: 'lede' }, `Once you lock, you can't change your answers. Nothing is shown until ${peerName(view)} has locked too.`),
+      button('Lock my answers', () => session.finish(), 'primary wide'),
+      undoButton(view))],
+  };
+}
+
+function matchLocked(view) {
+  const line = h('span');
+  const patch = (v) => setText(line, v.peer?.online ? `${peerName(v)} is still choosing` : `${peerName(v)} is away for a moment. Your answers are saved.`);
+  patch(view);
+  return { nodes: [card(...matchHead(view, 'Yours are locked'), h('h2', { tabindex: '-1' }, 'Now we wait'), pencilLine(line))], patch };
+}
+
+function matchResult(view) {
+  const { result, me } = view;
+  const both = result.rounds.filter((item) => item.both);
+  const maybe = result.rounds.filter((item) => !item.both);
+  const list = (items) => h('ul', { class: 'recap' }, ...items.map((item) => h('li', {}, h('h4', {}, questionText({ ...item, kind: 'match' }, view)))));
+  return {
+    nodes: [
+      card(
+        rings(172 - both.length * 11, { kind: 'meet' }),
+        h('h2', { class: 'verdict', tabindex: '-1' }, both.length ? `${both.length} shared ${both.length === 1 ? 'yes' : 'yeses'}` : 'No shared yes this time'),
+        h('p', { class: 'lede' }, both.length ? 'You both want this. No more hinting.' : maybe.length ? 'But there is something to talk about below.' : 'Different moods tonight. Try another pack.'),
+        both.length > 0 && list(both),
+        result.packName && h('p', { class: 'soft' }, `Pack: ${result.packName}`),
+        me.role === 'host'
+          ? button('Play again', () => { picking = true; gameKind = null; render(session.view()); }, 'primary wide')
+          : h('p', {}, `${peerName(view)} can start a new game.`),
+        bookButton()),
+      maybe.length > 0 && card(h('h3', {}, 'Worth talking about'),
+        h('p', { class: 'soft' }, 'At least one of you said maybe, and nobody said no.'), list(maybe)),
+    ],
+  };
+}
+
+/* ---------- our book ---------- */
+
+/** The open answers of the current game as finished texts, so later changes to questions or names leave the book alone. */
+function bookEntry(room) {
+  const story = room.story();
+  if (!story?.rounds.length) return null;
+  const view = room.view();
+  const name = peerName(view);
+  const mine = view.me.role;
+  const line = (byMe, verb, text) => ({ role: byMe ? mine : other(mine), who: `${byMe ? view.me.name : name}${verb}`, text });
+  const toRound = {
+    guess: (item) => {
+      const about = item.subject === 'me';
+      return {
+        q: questionText(item, view),
+        lines: [line(about, ' answered', answerText(item.truth, item, view)), line(!about, ' guessed', answerText(item.guess, item, view))],
+        tag: item.match ? 'Match' : 'Miss', hit: item.match,
+      };
+    },
+    talk: (item) => ({
+      q: questionText({ ...item, kind: 'talk' }, view),
+      lines: [[true, item.mine], [false, item.theirs]].filter(([, text]) => text !== null).map(([byMe, text]) => line(byMe, '', text)),
+      tag: item.skipped ? 'Skipped' : '', hit: false,
+    }),
+    match: (item) => ({ q: questionText({ ...item, kind: 'match' }, view), lines: [], tag: item.both ? 'You both said yes' : 'Worth talking about', hit: item.both }),
+  }[story.mode];
+  return { id: story.id, kind: KINDS[story.mode].name, pack: story.packName, names: [view.me.name, name], rounds: story.rounds.map(toRound) };
+}
+
+const bookButton = () => !solo && h('button', { type: 'button', class: 'quiet skip', onclick: () => act(() => { reading = true; render(session.view()); }) }, 'Open our book');
+
+async function saveCopy() {
+  const file = new File([bookText(readBook())], 'jiddra-inte-our-book.txt', { type: 'text/plain' });
+  if (navigator.canShare?.({ files: [file] })) {
+    await navigator.share({ files: [file] }).catch(() => {});
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  h('a', { href: url, download: file.name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function bookGame(game) {
+  const item = h('details', { class: 'card game' });
+  let armed = false;
+  const remove = h('button', { type: 'button', class: 'quiet skip' }, 'Remove from the book');
+  remove.addEventListener('click', () => act(() => {
+    if (armed) { removeGame(game.id); item.remove(); return; }
+    armed = true;
+    remove.textContent = 'Tap again to remove it for good';
+    setTimeout(() => { armed = false; remove.textContent = 'Remove from the book'; }, 3500);
+  }));
+  item.append(
+    h('summary', {}, h('b', {}, game.pack), h('span', { class: 'soft small' }, `${titleOf(game)}. ${game.kind}, ${game.rounds.length} saved`)),
+    h('ol', { class: 'recap' }, ...game.rounds.map((round) => h('li', {},
+      h('h4', {}, round.q),
+      round.lines.length > 0 && h('dl', { class: 'quotes' }, ...round.lines.map((l) =>
+        h('div', { class: l.role === 'guest' ? 'guest' : 'host' }, h('dt', {}, l.who), h('dd', {}, l.text)))),
+      round.tag && h('span', { class: round.hit ? 'tag hit' : 'tag' }, round.tag)))),
+    remove);
+  return item;
+}
+
+function bookScreen(onBack) {
+  const games = readBook();
+  return {
+    nodes: [
+      h('div', { class: 'intro book' }, h('h2', { tabindex: '-1' }, 'Our book'),
+        h('p', { class: 'lede' }, games.length ? 'Everything you two have opened, saved on this device.' : 'Empty so far. Answers land here as soon as you both can see them.'),
+        h('div', { class: 'actions' },
+          button('Close the book', onBack, 'secondary'),
+          games.length > 0 && button('Save a copy', saveCopy, 'secondary')),
+        games.length > 0 && h('p', { class: 'small' }, 'A phone can clear what a website has saved. Save a copy now and then.')),
+      ...games.map(bookGame),
+    ],
+  };
+}
+
+const matchScreens = { answer: matchAnswer, review: matchReview, locked: matchLocked };
 const talkScreens = { answer: talkAnswer, locked: talkLocked, open: talkOpen };
 const playScreens = { wait: waitScreen, answer: answerScreen, locked: lockedScreen, judge: judgeScreen, reveal: revealScreen };
 const phaseScreens = { name: nameScreen, waiting: waitingScreen, lobby: lobbyScreen, result: resultScreen, full: fullScreen };
@@ -899,7 +1072,7 @@ function screenKey(view) {
     const { round } = view;
     return ['play', view.me.role, round.index, round.stage, round.kind, Boolean(round.question), round.match, round.myOpen, round.peerOpen].join('|');
   }
-  return [view.phase, picking, gameKind].join('|');
+  return [view.phase, picking, gameKind, reading].join('|');
 }
 
 function show(key, screen, layout) {
@@ -915,7 +1088,8 @@ function show(key, screen, layout) {
 
 function render(view) {
   if (!session) return;
-  if (view.phase !== 'result') picking = false;
+  if (view.phase !== 'result') picking = reading = false;
+  if (!solo && !keepGame(bookEntry(session))) bookFull = true;
   if (view.phase === 'play') {
     gameKind = null;
     if (view.round.index === 0 && ['answer', 'wait'].includes(view.round.stage)) opened.clear();
@@ -924,7 +1098,7 @@ function render(view) {
   updateNotice(view);
   const key = screenKey(view);
   if (key !== current.key) {
-    const build = view.phase === 'play' ? (view.round.kind === 'talk' ? talkScreens : playScreens)[view.round.stage] : phaseScreens[view.phase];
+    const build = view.phase === 'play' ? ({ talk: talkScreens, match: matchScreens }[view.round.kind] ?? playScreens)[view.round.stage] : phaseScreens[view.phase];
     const wide = (view.phase === 'lobby' && view.me.role === 'host') || picking;
     const layout = wide ? 'lobby' : ['play', 'result'].includes(view.phase) ? view.phase : 'room';
     if (build) show(key, build(view), layout);
@@ -946,6 +1120,11 @@ function talkNews(view) {
   return 'Both answers are sealed. Decide who opens first.';
 }
 
+function matchNews({ round }) {
+  if (round.stage === 'locked') return 'Your answers are locked.';
+  return round.stage === 'review' ? 'That was the last one. Lock your answers.' : '';
+}
+
 function announce(view) {
   const { round, phase } = view;
   const now = { where: `${phase}|${round?.index}`, stage: `${round?.stage ?? ''}${round?.myOpen ? 'm' : ''}${round?.peerOpen ? 'p' : ''}` };
@@ -953,6 +1132,8 @@ function announce(view) {
   const name = peerName(view);
   if (phase === 'play' && round.kind === 'talk') {
     if (!(same && now.stage === spoken.stage)) say(talkNews(view));
+  } else if (phase === 'play' && round.kind === 'match') {
+    if (!(same && now.stage === spoken.stage) && matchNews(view)) say(matchNews(view));
   } else if (phase === 'play' && !(same && now.stage === spoken.stage)) {
     const mine = round.subject === 'me';
     say({
@@ -965,13 +1146,13 @@ function announce(view) {
   } else if (phase === 'lobby' && spoken.where && !same) {
     say(`${name} is here.`);
   } else if (phase === 'result' && !same) {
-    say(view.result.mode === 'talk' ? 'That was the last question.' : `Result: ${view.result.percent} percent.`);
+    say(view.result.mode !== 'guess' ? 'That was the last one.' : `Result: ${view.result.percent} percent.`);
   }
   spoken = now;
 }
 
 // A phone can keep older question files for a few minutes. Fetching them again replaces the kept copies.
-const FILES = ['./', 'app.js', 'game.js', 'net.js', 'questions.js', 'talks.js', 'style.css', 'icons.svg'];
+const FILES = ['./', 'app.js', 'game.js', 'net.js', 'questions.js', 'talks.js', 'matches.js', 'book.js', 'style.css', 'icons.svg'];
 async function updateGame() {
   await Promise.allSettled(FILES.map((file) => fetch(file, { cache: 'reload' })));
   location.reload();
@@ -994,6 +1175,7 @@ function updateNotice(view) {
   else if (view.peer && !view.peer.online && ['lobby', 'play', 'result'].includes(view.phase)) {
     text = `${peerName(view)} is away for a moment. The game waits.`;
   } else if (view.outdated) text = OUTDATED;
+  else if (bookFull && view.phase === 'result') text = BOOK_FULL;
   if (solo || view.phase === 'full') text = '';
   if (text === noticeEl.dataset.next) return;
   noticeEl.dataset.next = text;
@@ -1056,6 +1238,7 @@ function closeRoom() {
   session = null;
   roomKey = null;
   picking = false;
+  reading = false;
   spoken = {};
   opened = new Set();
   gameKind = null;
@@ -1111,5 +1294,7 @@ leaveButton.addEventListener('click', () => {
 $('leave-stay').addEventListener('click', () => leaveDialog.close());
 $('leave-go').addEventListener('click', leaveRoom);
 window.addEventListener('hashchange', route);
+importRooms((key) => peekRoom(key, bookEntry));
+navigator.storage?.persist?.().catch(() => {}); // asks the browser not to clear the book; it may say no
 stageEl.append(rings(96, { kind: 'meet', words: ['me', 'you'] }));
 route();

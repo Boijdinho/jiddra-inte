@@ -58,3 +58,9 @@ Pack ids: firstmet, simplehard, awkward, wowshit, hottakes, weird, spicy (adult)
       peerLocked, canLock, canSkip, myOpen, peerOpen, canOpen, canNext, myValue, peerValue /* null until peerOpen */ }
 - me.score/peer.score are 0 in talk. result in talk = { mode:'talk', packName, rounds:[{ question:{q}, mine, theirs, skipped }] } (in guess, result.mode = 'guess').
 - createSolo active() in talk: host answers, then guest, then whoever has canOpen, otherwise stay.
+
+# Addition: third game mode "match" (Secret yes) and the book
+- 12 wishes from the pack (`matches.js`, ids unique across all packs; `MATCH_MIX` draws from packs without `adult`). Same `q` for both, {other} = the other player. Everyone goes at their own pace: pick(0 no | 1 maybe | 2 yes), undo(), then finish(), which is final.
+- Doc gains done:bool and picks:null|number[12]. PRIVACY: picks enter the broadcast only when both docs are done. From then on the other DEVICE holds all picks; the UI only shows wishes without a no, and never who said maybe.
+- round = { kind:'match', index, total:12, question, stage:'answer'|'review'|'locked', peerLocked, canUndo }. result = { mode:'match', packName, total, rounds:[{ question, both /* two yeses, else a maybe is involved */ }] }.
+- session.story() = { id, mode, packName, rounds } with only what both can see so far. app.js turns it into finished text and book.js keeps it in localStorage `jiddrainte:book`. Sealed or skipped unopened answers are not in it.

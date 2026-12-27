@@ -4,6 +4,8 @@ A question game for two, each on their own phone or computer. No accounts, no se
 
 - **Guess me**: one answers about themself, the other guesses. 8 rounds, points for every match. Topics in `questions.js`.
 - **Spill it**: both answer the same open question, then open the answers one at a time. No points. Topics in `talks.js`.
+- **Secret yes**: both answer yes, maybe or no to 12 things in secret. Only what nobody said no to is shown. Packs in `matches.js`.
+- **Our book**: every opened answer is saved on each player's own device (`book.js`). Solo games are not saved.
 - **Try it solo**: play both parts on one screen.
 
 ## Run it here

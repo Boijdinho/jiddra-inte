@@ -25,6 +25,9 @@ export const TALKS = ['t', 'u'].map(id => ({
   questions: Array.from({ length: 12 }, (_, i) => ({ id: `${id}-${i}`, q: `What about {other} and ${id}${i}?` })),
 }));
 
+export const MATCH_MIX = { id: 'matchmix', name: 'Match mix', blurb: '', icon: 'matchmix' };
+export const MATCHES = [{ id: 'm', name: 'Match m', blurb: '', icon: 'm', questions: Array.from({ length: 16 }, (_, i) => ({ id: `m-${i}`, q: `Do m-${i} with {other}` })) }];
+
 export const memoryStorage = () => {
   const map = new Map();
   return { getItem: k => map.get(k) ?? null, setItem: (k, v) => void map.set(k, String(v)), removeItem: k => map.delete(k), map };
@@ -79,7 +82,7 @@ export function world({ seed = 1, loss = 0, dup = 0, delay = 0 } = {}) {
     open: (role, storage = memoryStorage(), key = 'room') => {
       const before = new Set(nodes);
       const session = createSession({
-        key, role, connect, storage, packs: PACKS, mixed: MIXED, talks: TALKS, talkMix: TALK_MIX, random, now: () => time,
+        key, role, connect, storage, packs: PACKS, mixed: MIXED, talks: TALKS, talkMix: TALK_MIX, matches: MATCHES, matchMix: MATCH_MIX, random, now: () => time,
         setInterval: (fn, every) => (timers.set(++id, { fn, every, at: time + every }), id),
         clearInterval: t => timers.delete(t),
       });

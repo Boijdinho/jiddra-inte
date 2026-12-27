@@ -1,18 +1,20 @@
 // Game rules and state. Each player owns one document; everything shown is derived from (my doc, peer doc).
 import { connect as netConnect } from './net.js';
+import { MATCH_MIX, MATCHES } from './matches.js';
 import { MIXED, PACKS } from './questions.js';
 import { TALK_MIX, TALKS } from './talks.js';
 
-const TOTAL = 8, PACK_ROUNDS = 6, TEXT_ROUNDS = 5, MAX_SCORE = 5;
+const TOTAL = 8, MATCH_TOTAL = 12, PACK_ROUNDS = 6, TEXT_ROUNDS = 5, MAX_SCORE = 5;
 const HEARTBEAT = 4000, ONLINE_FOR = 12000, REPLY_GAP = 1000;
 const NAME_MAX = 24, TEXT_MAX = 600, QUESTION_MAX = 160, USED_MAX = 1000;
+const NO = 0, YES = 2; // 1 is maybe
 const SKIP_GUARD = 600; // a second tap on Skip must not hit the next question too
 const USED_KEY = 'jiddrainte:used';
 
 const pointsFor = r => (r === 2 || r === 3 ? 2 : 1);
 const leadRole = r => (r % 2 ? 'guest' : 'host'); // the subject
-const packRounds = mode => (mode === 'talk' ? TOTAL : PACK_ROUNDS);
-const freshFields = g => ({ g, locks: {}, vals: {}, own: {}, verdicts: {}, opened: {}, skip: {}, next: 0 });
+const packRounds = mode => ({ talk: TOTAL, match: MATCH_TOTAL }[mode] ?? PACK_ROUNDS);
+const freshFields = g => ({ g, locks: {}, vals: {}, own: {}, verdicts: {}, opened: {}, skip: {}, next: 0, done: false, picks: null });
 
 // ---------- validation: peer docs (and whatever is in storage) are untrusted ----------
 
@@ -27,10 +29,12 @@ const clean = (x, max) => typeof x !== 'string' ? ''
 
 const cleanValue = x => (Number.isInteger(x) && x >= 0 && x < 4 ? x : clean(x, TEXT_MAX) || undefined);
 
-/** Copies only valid entries for rounds 0..7. */
-function cleanRounds(raw, read) {
+const cleanPicks = x => (Array.isArray(x) && x.length === MATCH_TOTAL && x.every(v => isCount(v) && v <= YES) ? [...x] : null);
+
+/** Copies only valid entries for the rounds of a game. */
+function cleanRounds(raw, read, total = TOTAL) {
   const out = {};
-  if (isObject(raw)) for (let r = 0; r < TOTAL; r++) {
+  if (isObject(raw)) for (let r = 0; r < total; r++) {
     const v = Object.hasOwn(raw, r) ? read(raw[r]) : undefined;
     if (v !== undefined) out[r] = v;
   }
@@ -39,7 +43,7 @@ function cleanRounds(raw, read) {
 
 function cleanDoc(raw) {
   if (!isObject(raw) || raw.v !== 2 || !isId(raw.id) || !isCount(raw.n) || !['host', 'guest'].includes(raw.role)) return null;
-  const host = raw.role === 'host', game = raw.game, mode = game?.mode === 'talk' ? 'talk' : 'guess';
+  const host = raw.role === 'host', game = raw.game, mode = ['talk', 'match'].includes(game?.mode) ? game.mode : 'guess';
   const flags = x => cleanRounds(x, v => v === true || undefined);
   const locks = flags(raw.locks);
   const ifLocked = map => Object.fromEntries(Object.entries(map).filter(([r]) => locks[r]));
@@ -57,6 +61,8 @@ function cleanDoc(raw) {
     opened: ifLocked(flags(raw.opened)),
     skip: flags(raw.skip),
     next: isCount(raw.next) ? Math.min(raw.next, TOTAL) : 0,
+    done: raw.done === true,
+    picks: raw.done === true ? cleanPicks(raw.picks) : null,
   };
 }
 
@@ -69,7 +75,7 @@ const write = (storage, key, value) => { try { storage.setItem(key, JSON.stringi
 function readSaved(storage, key) {
   const raw = read(storage, 'jiddrainte:' + key);
   const doc = cleanDoc(raw?.doc);
-  return doc && { doc, secret: cleanRounds(raw.secret, cleanValue), peer: cleanDoc(raw.peer) };
+  return doc && { doc, secret: cleanRounds(raw.secret, cleanValue, MATCH_TOTAL), peer: cleanDoc(raw.peer) };
 }
 
 function readUsed(storage) {
@@ -98,8 +104,8 @@ const shuffle = (list, random) =>
 const rank = (questions, used, random) =>
   shuffle(questions, random).sort((a, b) => used.lastIndexOf(a.id) - used.lastIndexOf(b.id));
 
-const pickTalks = (questions, used, random) =>
-  shuffle(rank(questions, used, random).slice(0, TOTAL), random).map(q => q.id);
+const pickAny = total => (questions, used, random) =>
+  shuffle(rank(questions, used, random).slice(0, total), random).map(q => q.id);
 
 /** 5 text + 1 choice (more of one kind if the pack is short of the other), split between the players. */
 function pickQuestions(questions, used, random) {
@@ -114,10 +120,13 @@ function pickQuestions(questions, used, random) {
   return qs;
 }
 
+const PICKERS = { guess: pickQuestions, talk: pickAny(TOTAL), match: pickAny(MATCH_TOTAL) };
+
 // ---------- session ----------
 
 export function createSession({
   key, role, connect = netConnect, storage = browserStorage(), packs = PACKS, mixed = MIXED, talks = TALKS, talkMix = TALK_MIX,
+  matches = MATCHES, matchMix = MATCH_MIX,
   now = Date.now, random = Math.random,
   setInterval = globalThis.setInterval.bind(globalThis), clearInterval = globalThis.clearInterval.bind(globalThis),
 }) {
@@ -126,7 +135,7 @@ export function createSession({
   let heardAt = -Infinity, sentAt = -Infinity, repliedAt = -Infinity, movedAt = -Infinity, peerTab = null, lastView = '';
   const listeners = new Set();
   const tab = crypto.randomUUID(); // tells the peer that this page was reloaded
-  const build = fingerprint(packs, talks);
+  const build = fingerprint(packs, talks, matches);
   let peerBuild; // undefined until the peer has been heard
 
   function load() {
@@ -164,8 +173,11 @@ export function createSession({
     const all = list => list.flatMap(p => p.questions);
     if (id === mixed.id) return { ...mixed, mode: 'guess', questions: all(packs.filter(p => !p.adult)) };
     if (id === talkMix.id) return { ...talkMix, mode: 'talk', questions: all(talks) };
-    const pack = packs.find(p => p.id === id), talk = talks.find(p => p.id === id);
-    return pack ? { ...pack, mode: 'guess' } : talk && { ...talk, mode: 'talk' };
+    if (id === matchMix.id) return { ...matchMix, mode: 'match', questions: all(matches.filter(p => !p.adult)) };
+    for (const [mode, list] of Object.entries({ guess: packs, talk: talks, match: matches })) {
+      const pack = list.find(p => p.id === id);
+      if (pack) return { ...pack, mode };
+    }
   }
 
   /** Looks up a game's pack and questions; null if this copy of the site does not have them. */
@@ -183,7 +195,9 @@ export function createSession({
     if (isFull()) return 'full';
     if (!doc.name) return 'name';
     if (!peer?.name || (!isHost() && !peer.partner)) return 'waiting';
-    if (!currentGame()) return 'lobby';
+    const game = currentGame();
+    if (!game) return 'lobby';
+    if (game.mode === 'match') return doc.picks && theirs().picks ? 'result' : 'play';
     return doc.next >= TOTAL ? 'result' : 'play';
   }
 
@@ -193,7 +207,24 @@ export function createSession({
   const fits = (game, r, v) => (kindOf(game, r) === 'choice'
     ? typeof v === 'number' && v < game.questions[r].options.length : typeof v === 'string');
 
-  const roundState = (game, r) => (game.mode === 'talk' ? talkState : guessState)(game, r);
+  const roundState = (game, r) => ({ talk: talkState, match: matchState }[game.mode] ?? guessState)(game, r);
+
+  /** Match: everyone goes through the wishes at their own pace, so the round is my first unanswered one. */
+  function matchState(game) {
+    const at = game.questions.findIndex((_, r) => !(r in secret)), index = at < 0 ? MATCH_TOTAL : at;
+    return {
+      kind: 'match', index, total: MATCH_TOTAL, question: game.questions[index] ?? null,
+      stage: doc.done ? 'locked' : at < 0 ? 'review' : 'answer',
+      peerLocked: theirs().done, canUndo: !doc.done && index > 0,
+    };
+  }
+
+  /** A wish that got a no is left out, and nothing tells who said maybe. */
+  function matchResult(game) {
+    const lowest = game.questions.map((_, r) => Math.min(doc.picks[r], theirs().picks[r]));
+    const rounds = game.questions.map((q, r) => ({ question: copy(q), both: lowest[r] === YES })).filter((_, r) => lowest[r] !== NO);
+    return { mode: 'match', packName: game.pack.name, total: MATCH_TOTAL, rounds: rounds.sort((a, b) => b.both - a.both) };
+  }
 
   function guessState(game, r) {
     const kind = kindOf(game, r), mineIsTruth = iLead(r), them = theirs();
@@ -245,6 +276,7 @@ export function createSession({
   }
 
   function resultOf(game, rounds, mine, others) {
+    if (game.mode === 'match') return matchResult(game);
     const packName = game.pack.name;
     if (game.mode === 'talk') return { mode: 'talk', packName, rounds: rounds.map(talkResult) };
     return {
@@ -255,7 +287,7 @@ export function createSession({
 
   function view() {
     const at = phase(), game = isFull() ? null : currentGame();
-    const rounds = game ? Array.from({ length: TOTAL }, (_, r) => roundState(game, r)) : [];
+    const rounds = game && game.mode !== 'match' ? Array.from({ length: TOTAL }, (_, r) => roundState(game, r)) : [];
     const matched = subject => rounds.reduce((sum, s, r) => sum + (s.subject === subject && s.match ? pointsFor(r) : 0), 0);
     const mine = matched('peer'), others = matched('me'); // points go to the guesser
     const r = doc.next;
@@ -264,8 +296,23 @@ export function createSession({
       me: { name: doc.name, role: doc.role, score: mine },
       peer: peer?.name ? { name: peer.name, online: isOnline(), score: others } : null,
       round: at !== 'play' ? null
+        : game.mode === 'match' ? { ...matchState(game), question: copy(matchState(game).question) }
         : { index: r, total: TOTAL, ...(game.mode === 'guess' && { points: pointsFor(r) }), ...rounds[r], question: copy(rounds[r].question) },
       result: at === 'result' ? resultOf(game, rounds, mine, others) : null,
+    };
+  }
+
+  /** Everything both players can see so far in this game, for the book. */
+  function story() {
+    const game = isFull() ? null : currentGame();
+    if (!game) return null;
+    const about = { id: `${isHost() ? doc.id : peer.id}:${doc.g}`, mode: game.mode, packName: game.pack.name };
+    if (game.mode === 'match') return { ...about, rounds: phase() === 'result' ? matchResult(game).rounds : [] };
+    const states = Array.from({ length: TOTAL }, (_, r) => roundState(game, r));
+    return {
+      ...about, rounds: game.mode === 'talk'
+        ? states.map(talkResult).filter(x => x.mine !== null || x.theirs !== null)
+        : states.map((s, r) => (s.stage === 'reveal' ? guessResult(s, r) : null)).filter(Boolean),
     };
   }
 
@@ -315,6 +362,7 @@ export function createSession({
     }
     const game = currentGame();
     if (!game) return changed;
+    if (game.mode === 'match') return releasePicks() || changed;
     if (game.mode === 'talk') ignoreEarlyOpens();
     else changed = releaseValues() || changed;
     // Follow the peer's Next or Skip, but only past rounds that are really finished.
@@ -339,6 +387,13 @@ export function createSession({
   function ignoreEarlyOpens() {
     const them = theirs();
     for (let r = 0; r < TOTAL; r++) if (!doc.locks[r]) { delete them.opened[r]; delete them.vals[r]; }
+  }
+
+  /** Match: the picks enter the broadcast doc only here, once both are done and can no longer change them. */
+  function releasePicks() {
+    if (!doc.done || !theirs().done || doc.picks) return false;
+    doc.picks = Array.from({ length: MATCH_TOTAL }, (_, r) => secret[r]);
+    return true;
   }
 
   function releaseValues() {
@@ -398,7 +453,7 @@ export function createSession({
     const pack = findPack(packId);
     catchUp();
     if (!isHost() || isOutdated() || !['lobby', 'result'].includes(phase()) || !(pack?.questions.length >= packRounds(pack?.mode))) return;
-    const qs = (pack.mode === 'talk' ? pickTalks : pickQuestions)(pack.questions, readUsed(storage), random);
+    const qs = PICKERS[pack.mode](pack.questions, readUsed(storage), random);
     const no = Math.max(doc.g, doc.game?.no ?? 0) + 1;
     newGame(no, qs);
     doc.game = { no, mode: pack.mode, packId, qs };
@@ -451,6 +506,37 @@ export function createSession({
     commit();
   }
 
+  /** The match state if I can still change my picks. Null if another tab is at another wish. */
+  function matching() {
+    const { g } = doc, before = currentGame(), at = before?.mode === 'match' ? matchState(before).index : null;
+    const moved = catchUp(), game = currentGame();
+    if (at === null || game?.mode !== 'match' || doc.done) return null;
+    const s = matchState(game);
+    if (moved && (doc.g !== g || s.index !== at)) { emit(); return null; }
+    return s;
+  }
+
+  /** Match: 0 no, 1 maybe, 2 yes. */
+  function pick(value) {
+    const s = matching();
+    if (s?.stage !== 'answer' || !isCount(value) || value > YES) return;
+    secret[s.index] = value;
+    commit();
+  }
+
+  function undo() {
+    const s = matching();
+    if (!s?.canUndo) return;
+    delete secret[s.index - 1];
+    commit();
+  }
+
+  function finish() {
+    if (matching()?.stage !== 'review') return;
+    doc.done = true;
+    commit();
+  }
+
   // ---------- wiring ----------
 
   const onVisible = () => { if (document.visibilityState === 'visible') { catchUp(); send(); emit(); } };
@@ -484,7 +570,7 @@ export function createSession({
 
   return {
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    view, setName, start, lock, judge, open, skip, next,
+    view, story, setName, start, lock, judge, open, skip, next, pick, undo, finish,
     destroy() {
       destroyed = true;
       clearInterval(timer);
@@ -494,6 +580,13 @@ export function createSession({
       net?.close();
     },
   };
+}
+
+/** Reads a room this device remembers without connecting to it or changing it. */
+export function peekRoom(key, read, storage = browserStorage()) {
+  if (!readSaved(storage, key)) return null;
+  const room = createSession({ key, role: 'host', storage, connect: () => ({ send() {}, close() {} }) });
+  try { return read(room); } finally { room.destroy(); }
 }
 
 // ---------- solo test mode ----------
@@ -530,7 +623,7 @@ export function createSolo({ names, onChange, storage = browserStorage(), ...opt
     if (host.view().phase !== 'play') return (current = host);
     const turn = [host, guest].find(s => {
       const { stage, subject, canOpen } = s.view().round ?? {};
-      return stage === 'answer' || canOpen || (stage === 'judge' && subject === 'me');
+      return stage === 'answer' || stage === 'review' || canOpen || (stage === 'judge' && subject === 'me');
     });
     return (current = turn ?? current); // on a reveal, whoever was active stays
   }
